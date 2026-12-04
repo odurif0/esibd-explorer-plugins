@@ -164,7 +164,7 @@ def test_all_on_presses_each_button_in_beam_order_once_the_previous_device_is_on
     assert all(later - earlier >= 2.0 for earlier, later in zip(times, times[1:]))  # Each waited for the previous.
     assert all(d.recording for d in devices)  # Recording started once ON (refused by a plugin until then).
     assert sequence.summary.startswith("All ON finished. turned ON: TPG366, DMMR, AMPR_A")
-    assert lines[-1] == sequence.summary
+    assert lines[-1] == sequence.summary and sequence.short() == "All ON done"
 
 
 def test_all_on_stops_at_the_first_failure_and_presses_nothing_after_it():
@@ -176,7 +176,8 @@ def test_all_on_stops_at_the_first_failure_and_presses_nothing_after_it():
     states = {s.name: (s.state, s.note) for s in sequence.steps}
     assert states["PSU_A"] == ("failed", "Connection pending")
     assert {states[n][0] for n in ("PSU_B", "AMX_HD", "ESI")} == {"not started"}
-    assert "Failed: PSU_A: Connection pending." in sequence.summary
+    assert "Failed: PSU_A: Connection pending." in sequence.summary  # The log; the page says it in a few words:
+    assert sequence.short() == "All ON: PSU_A failed, 3 not started"
 
 
 def test_all_on_goes_on_past_an_ampr_that_does_not_start():
@@ -191,7 +192,7 @@ def test_all_on_goes_on_past_an_ampr_that_does_not_start():
     assert states["AMPR_B"] == "failed" and {states[n] for n in ("PSU_A", "PSU_B", "AMX_HD", "ESI")} == {"done"}
     assert "All ON: AMPR_B failed: its ON button went back OFF. The next devices start." in lines
     assert sequence.summary.startswith("All ON finished. turned ON: TPG366, DMMR, AMPR_A, PSU_A")
-    assert "failed: AMPR_B" in sequence.summary
+    assert "failed: AMPR_B" in sequence.summary and sequence.short() == "All ON: AMPR_B failed"
 
 
 def test_all_on_waits_for_the_first_pressure_reading_before_a_supply():
@@ -572,7 +573,10 @@ def test_the_default_limits_let_the_normal_pressures_start():
     interlock = ov.Interlock()
     interlock.titles = {1: "Funnel 1", 3: "Q1"}
     assert interlock.refusal(watch(tpg)) == "" and not any(g.above() for g in watch(tpg))
-    assert interlock.state(watch(tpg)) == ("ok", "Interlock: Funnel 1 (P1), P2 ≤ 1.0e+0 mbar · Q1 (P3), P4, P5, P6 ≤ 1.0e-2 mbar")
+    light, words, tip = interlock.state(watch(tpg))
+    assert (light, words) == ("ok", "Pressure OK")  # A few words on the page (user, 2026-12-04: too verbose)...
+    assert tip.splitlines()[:3] == ["Funnel 1 (P1): 3.8e-1 mbar (limit 1.0e+0 mbar)", "P2: 3.7e-1 mbar (limit 1.0e+0 mbar)",
+                                    "Q1 (P3): 6.7e-3 mbar (limit 1.0e-2 mbar)"]  # ... the readings in the tooltip.
 
 
 def test_the_funnels_and_the_quadrupoles_have_their_own_limit():
@@ -581,9 +585,12 @@ def test_the_funnels_and_the_quadrupoles_have_their_own_limit():
     tpg.channels[0].value = 0.6  # Funnel: above the quadrupoles' limit but not its own.
     assert not any(g.above() for g in watch(tpg))
     tpg.channels[0].value = 1.1
-    assert interlock.refusal(watch(tpg)) == "pressure interlock: P1 1.1e+0 mbar > 1.0e+0 mbar"
+    assert interlock.refusal(watch(tpg)) == "pressure high (P1 1.1e+0 mbar)"
     tpg.channels[0].value, tpg.channels[2].value = 0.38, 1.1e-2
-    assert interlock.refusal(watch(tpg)) == "pressure interlock: P3 1.1e-2 mbar > 1.0e-2 mbar"
+    assert interlock.refusal(watch(tpg)) == "pressure high (P3 1.1e-2 mbar)"
+    tpg.channels[3].value, tpg.channels[4].value, tpg.channels[5].value = 1.0, 2.0, 3.0
+    assert interlock.refusal(watch(tpg)) == "pressure high (P3 1.1e-2 mbar, P4 1.0e+0 mbar +2)"
+    assert interlock.state(watch(tpg))[:2] == ("fault", "Pressure high: P3 1.1e-2 mbar, P4 1.0e+0 mbar +2")
 
 
 def test_a_limit_of_zero_does_not_watch_its_gauges():
@@ -622,11 +629,14 @@ def test_the_interlock_trips_after_3_s_above_and_releases_after_3_s_below():
     assert not interlock.tripped
     tpg.channels[3].value = 2.3e-2  # Q2 rises.
     assert trip(interlock, tpg, clock, 3) == [] and not interlock.tripped  # 3 s since the first reading above.
-    assert interlock.refusal(watch(tpg)).startswith("pressure interlock: Q2 (P4) 2.3e-2 mbar > 1.0e-2 mbar")
+    assert interlock.refusal(watch(tpg)) == "pressure high (Q2 2.3e-2 mbar)"
     assert trip(interlock, tpg, clock, 2) == ["tripped"] and interlock.tripped
-    assert interlock.cause == "Q2 (P4) 2.3e-2 mbar > 1.0e-2 mbar"
+    assert interlock.cause == "Q2 2.3e-2 mbar"
+    assert interlock.state(watch(tpg))[:2] == ("fault", "Pressure high: Q2 2.3e-2 mbar")
     tpg.channels[3].value = 5e-3
-    assert trip(interlock, tpg, clock, 2) == [] and interlock.tripped and interlock.refusal(watch(tpg))
+    assert trip(interlock, tpg, clock, 2) == [] and interlock.tripped
+    assert interlock.refusal(watch(tpg)) == "interlock tripped, pressure normal for less than 3 s"
+    assert interlock.state(watch(tpg))[:2] == ("fault", "Interlock tripped")
     assert trip(interlock, tpg, clock, 2) == ["released"] and not interlock.tripped
     assert interlock.refusal(watch(tpg)) == ""
 
@@ -651,14 +661,14 @@ def test_a_pressure_that_is_not_read_neither_trips_nor_releases():
     tpg.controller.initialized = False
     trip(interlock, tpg, clock, 20)
     assert not interlock.tripped and interlock.refusal(watch(tpg)) == ""
-    assert interlock.state(watch(tpg))[0] == "busy"  # Said on the page: it protects nothing now.
+    assert interlock.state(watch(tpg))[:2] == ("busy", "No pressure reading")  # Said on the page: it protects nothing now.
     tpg.controller.initialized = True
     tpg.channels[5].value = 1.0
     trip(interlock, tpg, clock, 5)
     assert interlock.tripped
     tpg.controller.initialized = False
     trip(interlock, tpg, clock, 60)
-    assert interlock.tripped and "no reading now on" in interlock.refusal(watch(tpg))
+    assert interlock.tripped and interlock.refusal(watch(tpg)) == "interlock tripped, no pressure reading"
     tpg.controller.initialized, tpg.channels[5].value = True, 2e-6
     trip(interlock, tpg, clock, 5)
     assert not interlock.tripped
@@ -703,11 +713,11 @@ def test_every_start_the_guard_lets_through_is_logged_with_the_readings_checked(
     tpg = pressures(clock, NORMAL)
     interlock = ov.Interlock()
     interlock.titles = {1: "Funnel 1", 3: "Q1"}
-    assert interlock.checked(watch(tpg)) == ("Funnel 1 (P1) 3.8e-1 mbar, P2 3.7e-1 mbar ≤ 1.0e+0 mbar; "
-                                             "Q1 (P3) 6.7e-3 mbar, P4 1.0e-5 mbar, P5 5.0e-4 mbar, P6 2.0e-6 mbar ≤ 1.0e-2 mbar")
+    assert interlock.checked(watch(tpg)) == "pressure OK"
     tpg.channels[3] = Gauge(4, float("nan"), "Sensor off")
-    assert interlock.checked(watch(tpg)).endswith("; no reading on P4: not checked")
-    assert not interlock.unread(watch(tpg)) and interlock.checked([]) == "no gauge watched (Settings)"
+    assert interlock.checked(watch(tpg)) == "pressure OK (P4 not read)"
+    assert interlock.state(watch(tpg))[:2] == ("busy", "Not read: P4")
+    assert not interlock.unread(watch(tpg)) and interlock.checked([]) == "no pressure watched (Settings)"
     tpg.controller.initialized = False
     assert interlock.unread(watch(tpg)) and not interlock.unread([])
 

@@ -80,17 +80,17 @@ def test_overview_turns_the_devices_on_and_off_in_the_complete_explorer_applicat
     interlock = report["interlock"]
     assert interlock["settings"] == {"enabled": True, "threshold": 0.01, "funnel": 1.0, "minimum": 0.0}
     assert interlock["trip"]["tripped"] and interlock["trip"]["buttons"] == {"TPG366": True, "AMPR_A": False}, interlock
-    assert "Q1 (P3) 2.0e-2 mbar > 1.0e-2 mbar" in interlock["trip"]["label"]
+    assert interlock["trip"]["label"] == "▲ Pressure high: Q1 2.0e-2 mbar"  # A few words (user, 2026-12-04).
     assert interlock["trip"]["sequence"] == "Interlock OFF finished. turned OFF: AMPR_A."
-    assert interlock["refused"] == {"AMPR_A": False, "lines": ["AMPR_A: ON refused by the pressure interlock: Q1 (P3) 2.0e-2 mbar > 1.0e-2 mbar."]}
-    assert interlock["all_on"] == ["All ON refused: pressure interlock: Q1 (P3) 2.0e-2 mbar > 1.0e-2 mbar."], interlock
-    assert interlock["released"]["on"] is True and interlock["released"]["label"].endswith("≤ 1.0e-2 mbar")
+    assert interlock["refused"] == {"AMPR_A": False, "lines": ["AMPR_A: ON refused, pressure high (Q1 2.0e-2 mbar)."]}
+    assert interlock["all_on"] == ["All ON refused: pressure high (Q1 2.0e-2 mbar)."], interlock
+    assert interlock["released"]["on"] is True and interlock["released"]["label"] == "● Pressure OK"
     preset = report["preset"]
     assert preset["file"] == "Probe.json" and preset["outputs"] == ["Entry_IF1"] and preset["value"] == 12.0, preset
-    assert preset["combo"] == "Probe" and preset["label_changed"] == "Probe · modified (1)"
+    assert preset["combo"] == "Probe" and preset["label_changed"] == "modified (1)"
     assert preset["seen"] == {"changes": [["Funnel 1 Entry", 7.0, 12.0]], "busy": ""}
     assert preset["value_after"] == 12.0 and preset["ok"] and preset["loaded"].startswith("Preset loaded. applied: Funnel 1 Entry")
-    assert preset["label_loaded"] == "Probe · as loaded"
+    assert preset["label_loaded"] == "as loaded"
     assert report["guards"] == {"installed": True, "removed": True}
     off = report["off"]
     assert off["ok"] and off["summary"] == "All OFF finished. turned OFF: AMPR_A, TPG366.", off
@@ -101,9 +101,9 @@ def test_overview_turns_the_devices_on_and_off_in_the_complete_explorer_applicat
         "All OFF: AMPR_A OFF pressed.", "All OFF: TPG366 OFF pressed."]
     assert any(line.endswith("AMPR_A: OFF → Connecting") or line.endswith("AMPR_A: OFF → ON") for line in log), log
     texts = [line.split(" ", 2)[2] for line in log]
-    waited = texts.index("All ON: AMPR_A waits: no pressure reading from the TPG366 yet.")  # Its first sample.
-    checked = [i for i, text in enumerate(texts) if text.startswith("AMPR_A ON: pressure checked")]
-    assert [texts[i] for i in checked] == ["AMPR_A ON: pressure checked: Q1 (P3) 1.0e-5 mbar, Q2 (P4) 1.0e-5 mbar ≤ 1.0e-2 mbar."] * 2
+    waited = texts.index("All ON: AMPR_A waits: no pressure reading yet.")  # The TPG366's first sample.
+    checked = [i for i, text in enumerate(texts) if text.startswith("AMPR_A ON: pressure")]
+    assert [texts[i] for i in checked] == ["AMPR_A ON: pressure OK."] * 2
     assert waited < checked[0] < texts.index("All ON: AMPR_A ON pressed."), texts  # All ON, then the start after release.
     assert report["close_s"] < 10 and "close_error" not in report
 

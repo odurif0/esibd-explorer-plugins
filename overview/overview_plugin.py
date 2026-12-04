@@ -25,9 +25,9 @@ import sys
 import time
 
 from PyQt6.QtCore import QPointF, Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPalette, QPen, QPixmap, QPolygonF
-from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout,
-                             QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStyle,
+from PyQt6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPalette, QPen, QPixmap, QPolygonF
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout,
+                             QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStyle,
                              QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
 from esibd.core import PARAMETERTYPE, PLUGINTYPE, PRINT, parameterDict
@@ -65,14 +65,54 @@ def providePlugins():
     return [Overview]
 
 
-# Status colours only (state of a device, of Sync, a value outside its window); everything else follows the palette.
-LIGHTS = {"on": "#2f855a", "ok": "#2f855a", "busy": "#dd6b20", "fault": "#c53030", "off": "#718096",
-          "unknown": "#a0aec0"}
+# Status colours (a device, the pressure, Sync, a value outside its window); everything else follows the palette.
+LIGHTS = {"on": "#2f855a", "ok": "#2f855a", "busy": "#c05621", "fault": "#c53030", "off": "#718096",
+          "unknown": "#718096"}
+LIGHTS_DARK = {"on": "#68d391", "ok": "#68d391", "busy": "#f6ad55", "fault": "#fc8181", "off": "#a0aec0",
+               "unknown": "#a0aec0"}
 WARN = "#dd6b20"
-CARD_STYLE = "QFrame#overviewCard { border: 1px solid palette(mid); border-radius: 8px; }"
+ALL_OFF, ALL_ON = "#c53030", "#2f855a"
+SURFACE = "rgba(127, 127, 127, 0.08)"  # Cards and bars: a shade of the window, light or dark theme alike.
+LINE = "rgba(127, 127, 127, 0.24)"
+HOVER = "rgba(127, 127, 127, 0.16)"
+CARD_STYLE = f"QFrame#overviewCard {{ background-color: {SURFACE}; border: 1px solid {LINE}; border-radius: 10px; }}"
+BAR_STYLE = f"QFrame#overviewBar {{ background-color: {SURFACE}; border-radius: 10px; }}"
+CHIP_STYLE = (f"QToolButton {{ border: 1px solid {LINE}; border-radius: 11px; padding: 2px 10px 2px 6px; }}"
+              f"QToolButton:hover {{ background-color: {HOVER}; }}")
+MENU_STYLE = (f"QToolButton {{ border: none; border-radius: 7px; padding: 4px 10px; font-weight: 600; }}"
+              f"QToolButton:hover {{ background-color: {HOVER}; }} QToolButton::menu-indicator {{ image: none; width: 0; }}")
 
 
-def _dot(color, size=12):
+def _dark(widget):
+    return widget.palette().color(QPalette.ColorRole.Window).lightness() < 128
+
+
+def _color(light, dark):
+    return (LIGHTS_DARK if dark else LIGHTS).get(light, LIGHTS["unknown"])
+
+
+def _rgba(color, alpha):
+    color = QColor(color)
+    return f"rgba({color.red()}, {color.green()}, {color.blue()}, {alpha})"
+
+
+def _pill(color, radius=11):
+    """A rounded label tinted with its status colour (Qt draws square corners for a radius over half the height)."""
+    return (f"QLabel {{ background-color: {_rgba(color, 0.16)}; color: {color}; border-radius: {radius}px;"
+            f" padding: {max(1, radius - 8)}px {radius}px; font-weight: 600; }}")
+
+
+def _filled(color):
+    """All OFF and All ON: a button filled with its colour."""
+    color = QColor(color)
+    return (f"QPushButton {{ background-color: {color.name()}; color: white; border: none; border-radius: 7px;"
+            " padding: 6px 16px; font-weight: 600; }"
+            f"QPushButton:hover {{ background-color: {color.lighter(112).name()}; }}"
+            f"QPushButton:pressed {{ background-color: {color.darker(115).name()}; }}"
+            "QPushButton:disabled { background-color: rgba(127, 127, 127, 0.35); color: rgba(255, 255, 255, 0.75); }")
+
+
+def _dot(color, size=10):
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
@@ -89,6 +129,46 @@ def _dim(label):
     return label
 
 
+def _fonts():
+    """Values in the interface font with tabular digits (they change every second without jumping), the main one large."""
+    base = QApplication.font()
+    value = QFont(base)
+    value.setWeight(QFont.Weight.DemiBold)
+    try:  # Qt 6.7 and later.
+        value.setFeature(QFont.Tag.fromString("tnum"), 1)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    main = QFont(value)
+    main.setPointSizeF(max(base.pointSizeF(), 9.0) * 1.6)
+    main.setWeight(QFont.Weight.Bold)
+    title = QFont(base)
+    title.setPointSizeF(max(base.pointSizeF(), 9.0) * 1.1)
+    title.setWeight(QFont.Weight.Bold)
+    small = QFont(base)
+    small.setPointSizeF(max(base.pointSizeF(), 9.0) * 0.9)
+    return {"value": value, "main": main, "title": title, "small": small}
+
+
+class _Elided(QLabel):
+    """One line, cut with … when the room is short; the whole text in its tooltip."""
+
+    def __init__(self, text=""):
+        super().__init__(text)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(30)
+
+    def setText(self, text):  # noqa: N802 - Qt
+        super().setText(text)
+        self.setToolTip(text if self.fontMetrics().horizontalAdvance(text) > self.width() else "")
+
+    def paintEvent(self, event):  # noqa: ARG002, N802 - Qt
+        painter = QPainter(self)
+        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, self.width())
+        self.style().drawItemText(painter, self.rect(), int(self.alignment() | Qt.AlignmentFlag.AlignVCenter), self.palette(),
+                                  self.isEnabled(), text, self.foregroundRole())
+        painter.end()
+
+
 class _Trend(QWidget):
     """The last 30 minutes of one value, sampled by the Overview itself (never from Explorer's history)."""
 
@@ -99,7 +179,7 @@ class _Trend(QWidget):
         self.points = deque(maxlen=4000)
         self.setFixedHeight(34)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setToolTip("Last 30 min, one point per second.")
+        self.setToolTip("Last 30 min.")
 
     def add(self, when, value):
         self.points.append((when, value))
@@ -122,52 +202,65 @@ class _Trend(QWidget):
         span = (high - low) or abs(high) or 1.0
         end = self.points[-1][0]
         width, height = self.width() - 46, self.height() - 4
-        pen = QPen(palette.color(QPalette.ColorRole.Highlight))
-        pen.setWidthF(1.5)
-        painter.setPen(pen)
+        color = palette.color(QPalette.ColorRole.Highlight)
         line = QPolygonF()
+        lines = []
         for when, value in self.points:
             if value is None:
                 if line.size() > 1:
-                    painter.drawPolyline(line)
+                    lines.append(line)
                 line = QPolygonF()
                 continue
-            x = width * (1 - (end - when) / self.WINDOW_S)
-            y = 2 + height * (1 - (value - low) / span)
-            line.append(QPointF(x, y))
+            line.append(QPointF(width * (1 - (end - when) / self.WINDOW_S), 2 + height * (1 - (value - low) / span)))
         if line.size() > 1:
-            painter.drawPolyline(line)
+            lines.append(line)
+        for points in lines:  # A soft area under the line, then the line.
+            area = QPolygonF(points)
+            area.append(QPointF(points.last().x(), height + 2))
+            area.append(QPointF(points.first().x(), height + 2))
+            fill = QColor(color)
+            fill.setAlpha(40)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawPolygon(area)
+            pen = QPen(color)
+            pen.setWidthF(1.6)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPolyline(points)
         painter.end()
 
 
 class _Card(QFrame):
-    """One chamber: its title and pressure, then its rows; the main value of the card in large digits."""
+    """One chamber: its title and pressure badge, then its rows; the main value of the card in large digits."""
 
-    def __init__(self, card, fixed, big):
+    def __init__(self, card, fonts):
         super().__init__()
         self.setObjectName("overviewCard")
         self.setStyleSheet(CARD_STYLE)
         self.base_title = card["title"]
+        self.gauge = card.get("pressure")
+        self._badge = None
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(2)
+        layout.setContentsMargins(14, 10, 14, 12)
+        layout.setSpacing(3)
         head = QHBoxLayout()
         self.title = QLabel(card["title"])
-        font = self.title.font()
-        font.setBold(True)
-        self.title.setFont(font)
-        self.pressure = _dim(QLabel(""))
-        self.pressure.setFont(fixed)
+        self.title.setFont(fonts["title"])
+        self.pressure = QLabel("")
+        self.pressure.setFont(fonts["small"])
+        self.pressure.setVisible(False)
         head.addWidget(self.title)
         head.addStretch(1)
         head.addWidget(self.pressure)
         layout.addLayout(head)
+        layout.addSpacing(4)
         self.rows = []
         for row in card["rows"]:
             line = QHBoxLayout()
-            name = QLabel(row["label"])
+            name = _dim(QLabel(row["label"]))
             value = QLabel("—")
-            value.setFont(big if row.get("main") else fixed)
+            value.setFont(fonts["main"] if row.get("main") else fonts["value"])
             value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             line.addWidget(name)
@@ -175,6 +268,7 @@ class _Card(QFrame):
             line.addWidget(value)
             layout.addLayout(line)
             small = _dim(QLabel(""))
+            small.setFont(fonts["small"])
             small.setAlignment(Qt.AlignmentFlag.AlignRight)
             small.setVisible(False)
             layout.addWidget(small)
@@ -187,14 +281,21 @@ class _Card(QFrame):
         self.setMinimumWidth(_Cards.CARD_W)
         self.setMaximumWidth(_Cards.CARD_MAX_W)  # Compact cards; the label stays near its value.
 
-    def show_view(self, view, when):
+    def show_view(self, view, when, level="unknown", dark=False):
+        """``level``: the pressure against its interlock limit, 'ok', 'fault' (above) or 'unknown'."""
         title = self.base_title + (f" · {view.owner}" if view.owner else "")
         if self.title.text() != title:
             self.title.setText(title)
             self.title.setToolTip(f"{view.owner} drives this quadrupole." if view.owner else "")
-        if self.pressure.text() != view.pressure:
-            self.pressure.setText(view.pressure)
-        self.pressure.setToolTip(view.pressure_tip)
+        text = view.pressure.replace(" mbar", "") if view.pressure not in ("", "—") else view.pressure
+        if self.pressure.text() != text:
+            self.pressure.setText(text)
+            self.pressure.setVisible(bool(text))
+        badge = (level, dark)
+        if badge != self._badge:
+            self._badge = badge
+            self.pressure.setStyleSheet(_pill(_color(level, dark), radius=8))
+        self.pressure.setToolTip(f"{view.pressure} — {view.pressure_tip}" if text not in ("", "—") else view.pressure_tip)
         for (name, value, small, trend), row in zip(self.rows, view.rows):
             if value.text() != row.text:
                 value.setText(row.text)
@@ -212,6 +313,7 @@ class _Card(QFrame):
     def restyle(self):
         self.setStyleSheet("")
         self.setStyleSheet(CARD_STYLE)
+        self._badge = None
 
 
 class _Cards(QWidget):
@@ -227,7 +329,7 @@ class _Cards(QWidget):
         self.grid = QGridLayout(self)
         # Room for the vertical scroll bar: in a short dock the last column slid under it (probe, 2026-11-22).
         self.grid.setContentsMargins(0, 0, self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent) + 2, 0)
-        self.grid.setSpacing(8)
+        self.grid.setSpacing(10)
         self.grid.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.columns = 0
         self._place(self.MAX_COLUMNS)
@@ -240,6 +342,9 @@ class _Cards(QWidget):
             self.grid.removeWidget(card)
         for index, card in enumerate(self.cards):
             self.grid.addWidget(card, index // columns, index % columns)
+        rows = -(-len(self.cards) // columns)
+        for row in range(rows + 8):  # The cards keep their height; an empty last row takes the rest.
+            self.grid.setRowStretch(row, 1 if row == rows else 0)
 
     def resizeEvent(self, event):  # noqa: N802 - Qt
         spacing = self.grid.spacing()
@@ -257,7 +362,7 @@ class Overview(Plugin):
 
     name = "Overview"
     pluginType = PLUGINTYPE.CONTROL
-    version = "0.6.4"
+    version = "0.6.5"
     supportedVersion = "1.0"
     iconFile = "overview.png"
     CONFIG_FILE = "Overview.json"
@@ -351,78 +456,94 @@ class Overview(Plugin):
         super().initGUI()
         layout, addresses = self._load_config()
         self._board = _overview.Board(layout, addresses)
-        fixed = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
-        big = QFont(fixed)
-        big.setPointSizeF(max(fixed.pointSizeF(), 9.0) * 1.5)
-        big.setBold(True)
-        top = QHBoxLayout()
+        fonts = _fonts()
+        # Bar: All OFF, All ON, the pressure, the running sequence, then the preset.
+        bar = QFrame()
+        bar.setObjectName("overviewBar")
+        bar.setStyleSheet(BAR_STYLE)
+        top = QHBoxLayout(bar)
+        top.setContentsMargins(8, 6, 8, 6)
+        top.setSpacing(8)
+        self.all_off_button = QPushButton("■  All OFF")
+        self.all_off_button.setToolTip("Turn every device OFF now.")
+        self.all_off_button.setStyleSheet(_filled(ALL_OFF))
+        self.all_on_button = QPushButton("▶  All ON")
+        self.all_on_button.setToolTip("Turn every device ON in beam order.")
+        self.all_on_button.setStyleSheet(_filled(ALL_ON))
+        self.all_off_button.clicked.connect(self.all_off)
+        self.all_on_button.clicked.connect(self.all_on)
         self.interlock_label = QLabel("")
-        self.interlock_label.setWordWrap(True)
+        self.sequence_label = _dim(_Elided(""))
+        self.preset_combo = QComboBox()
+        self.preset_combo.setToolTip("Saved setpoints: AMPR voltages, RF amplitudes, AMX timing.")
+        self.preset_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.preset_combo.setMinimumWidth(90)
+        self.preset_label = _dim(QLabel(""))
+        self.preset_label.setFont(fonts["small"])
+        self.load_action = QAction("Load preset…", self)
+        self.load_action.setToolTip("Show what the preset changes, then apply it. Nothing is turned ON.")
+        self.load_action.triggered.connect(self.load_preset)
+        self.save_action = QAction("Save preset…", self)
+        self.save_action.triggered.connect(self.save_preset)
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        menu.addAction(self.load_action)
+        menu.addAction(self.save_action)
+        self.preset_menu = QToolButton()
+        self.preset_menu.setText("⋯")
+        self.preset_menu.setToolTip("Load or save a preset.")
+        self.preset_menu.setMenu(menu)
+        self.preset_menu.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.preset_menu.setStyleSheet(MENU_STYLE)
+        top.addWidget(self.all_off_button)
+        top.addWidget(self.all_on_button)
+        top.addSpacing(6)
+        top.addWidget(self.interlock_label)
+        top.addWidget(self.sequence_label, 1)
+        top.addWidget(_dim(QLabel("Preset")))
+        top.addWidget(self.preset_combo)
+        top.addWidget(self.preset_label)
+        top.addWidget(self.preset_menu)
+        self._fill_presets()
+        # Alarms: shown only while there are some.
+        self.alarm_box = QFrame()
+        self.alarm_box.setObjectName("overviewAlarms")
+        alarms = QHBoxLayout(self.alarm_box)
+        alarms.setContentsMargins(12, 6, 8, 6)
         self.alarm_label = QLabel("")
         self.alarm_label.setWordWrap(True)
         self.alarm_label.setTextFormat(Qt.TextFormat.RichText)
         self.alarm_button = QPushButton("Acknowledge")
-        self.alarm_button.setToolTip("Confirm that the alarms have been seen; those still present stay listed.")
+        self.alarm_button.setToolTip("The alarms have been seen; those still present stay listed.")
         self.alarm_button.clicked.connect(self.acknowledge_alarms)
-        self.alarm_button.setVisible(False)
-        self.alarm_label.setVisible(False)
-        self.all_off_button = QPushButton("■ All OFF")
-        self.all_off_button.setToolTip("Turn every device OFF at once: scans and maps stop first, the readers last.")
-        self.all_on_button = QPushButton("▶ All ON")
-        self.all_on_button.setToolTip("Turn every device ON in beam order, after confirmation.")
-        for button in (self.all_off_button, self.all_on_button):
-            font = button.font()
-            font.setBold(True)
-            button.setFont(font)
-            button.setMinimumHeight(30)
-        self.all_off_button.clicked.connect(self.all_off)
-        self.all_on_button.clicked.connect(self.all_on)
-        self.sequence_label = QLabel("")
-        self.sequence_label.setWordWrap(True)
-        self.preset_combo = QComboBox()
-        self.preset_combo.setToolTip("A saved set of the beamline's setpoints: AMPR voltages, RF amplitudes, AMX timing.")
-        self.preset_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
-        self.load_button = QPushButton("Load…")
-        self.load_button.setToolTip("Show what the selected preset would change, then apply it. Nothing is turned ON.")
-        self.save_button = QPushButton("Save…")
-        self.save_button.setToolTip("Save the present setpoints as a preset. Never the current limits, the ESI HV or heater.")
-        self.load_button.clicked.connect(self.load_preset)
-        self.save_button.clicked.connect(self.save_preset)
-        self.preset_label = _dim(QLabel(""))
-        top.addWidget(self.all_off_button)
-        top.addWidget(self.all_on_button)
-        top.addWidget(self.preset_combo)
-        top.addWidget(self.load_button)
-        top.addWidget(self.save_button)
-        top.addWidget(self.preset_label)
-        top.addSpacing(10)
-        top.addWidget(self.sequence_label, 1)
-        self._fill_presets()
+        alarms.addWidget(self.alarm_label, 1)
+        alarms.addWidget(self.alarm_button, 0, Qt.AlignmentFlag.AlignTop)
+        self.alarm_box.setVisible(False)
+        self._alarm_style = None
+        # Device chips, the cards, then one footer line.
         self.device_row = QHBoxLayout()
-        self.device_row.setSpacing(2)
+        self.device_row.setSpacing(6)
         self.device_row.addStretch(1)
-        self.cards = _Cards([_Card(card, fixed, big) for card in self._board.layout])
+        self.cards = _Cards([_Card(card, fonts) for card in self._board.layout])
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)  # Fewer columns instead.
         scroll.setWidget(self.cards)
         self.activity_label = _dim(QLabel(""))
-        self.activity_label.setWordWrap(True)
         self.activity_label.setTextFormat(Qt.TextFormat.RichText)
-        self.log_label = _dim(QLabel(""))
-        self.log_label.setWordWrap(True)
+        self.log_label = _dim(_Elided(""))
+        self.log_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        footer = QHBoxLayout()
+        footer.addWidget(self.activity_label)
+        footer.addWidget(self.log_label, 1)
         main = QVBoxLayout()
-        main.addLayout(top)
-        main.addWidget(self.interlock_label)
-        alarms = QHBoxLayout()
-        alarms.addWidget(self.alarm_label, 1)
-        alarms.addWidget(self.alarm_button)
-        main.addLayout(alarms)
+        main.setSpacing(8)
+        main.addWidget(bar)
+        main.addWidget(self.alarm_box)
         main.addLayout(self.device_row)
         main.addWidget(scroll, 1)
-        main.addWidget(self.activity_label)
-        main.addWidget(self.log_label)
+        main.addLayout(footer)
         self.addContentLayout(main)
 
     def finalizeInit(self):
@@ -439,7 +560,9 @@ class Overview(Plugin):
         super().updateTheme()
         for card in getattr(self.cards, "cards", ()):
             card.restyle()
-        self._states = {}  # Lights redrawn at the next refresh.
+        self._states = {}  # Lights, pressure and alarms redrawn at the next refresh.
+        self._interlock_state = None
+        self._alarm_style = None
 
     def _devices(self):
         return list(self.pluginManager.DeviceManager.getDevices())
@@ -460,8 +583,9 @@ class Overview(Plugin):
                 self._save_addresses()
             self._show_lights(devices)
             when = time.time()
+            levels, dark = self._pressure_levels(), _dark(self.cards)
             for card, view in zip(self.cards.cards, self._board.cards(self._quadrupole_owner())):
-                card.show_view(view, when)
+                card.show_view(view, when, levels.get(card.gauge, "unknown"), dark)
             self._show_activity()
             self._show_preset()
             self._tick_alarms(devices)
@@ -484,7 +608,7 @@ class Overview(Plugin):
             for index, name in enumerate(names):
                 button = QToolButton()
                 button.setText(name)
-                button.setAutoRaise(True)
+                button.setStyleSheet(CHIP_STYLE)
                 button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
                 button.clicked.connect(lambda _checked=False, n=name: self._open(n))
                 self.device_row.insertWidget(index, button)
@@ -496,10 +620,9 @@ class Overview(Plugin):
             previous = self._states.get(device.name)
             self._states[device.name] = state
             button = self._buttons[device.name]
-            button.setIcon(_dot(LIGHTS[state[0]]))
+            button.setIcon(_dot(_color(state[0], _dark(button))))
             detail = _overview.main_state(device)
-            button.setToolTip(f"{device.name}: {state[1]}" + (f" (state: {detail})" if detail and detail != state[1] else "")
-                              + ". Click to open its tab.")
+            button.setToolTip(f"{state[1]}" + (f" ({detail})" if detail and detail != state[1] else "") + ". Click: its tab.")
             if previous is not None:
                 self._log(f"{device.name}: {previous[1]} → {state[1]}")
 
@@ -550,9 +673,9 @@ class Overview(Plugin):
         sync = self._plugin("Sync")
         if sync is not None and callable(getattr(sync, "light_state", None)):
             state, words = sync.light_state()
-            parts.append(f"<span style='color:{LIGHTS.get(state, LIGHTS['unknown'])}'>●</span> "
+            parts.append(f"<span style='color:{_color(state, _dark(self.activity_label))}'>●</span> "
                          + html.escape(f"Sync: {words}"))
-        text = " · ".join(parts) or "No scan running."
+        text = " · ".join(parts) or "No scan running"
         if self.activity_label.text() != text:
             self.activity_label.setText(text)
 
@@ -589,7 +712,7 @@ class Overview(Plugin):
     def _tick_alarms(self, devices):
         conditions = {}
         if self._interlock.tripped:
-            conditions["interlock"] = f"Pressure interlock: {self._interlock.cause}"
+            conditions["interlock"] = f"Pressure high ({self._interlock.cause}): supplies OFF"
         conditions.update(_alarms.device_faults(devices, self.running()))
         conditions.update(_alarms.spray(self._board))
         conditions.update(_alarms.psu_limits(devices))
@@ -610,12 +733,19 @@ class Overview(Plugin):
 
     def _show_alarms(self):
         lines = self._alarms.lines()
-        text = "<br>".join(f"<span style='color:{LIGHTS[light]}'>●</span> {html.escape(line)}" for line, light in lines[:6])
-        if len(lines) > 6:
-            text += f"<br>… and {len(lines) - 6} more (see the log)"
+        dark = _dark(self.alarm_box)
+        text = "<br>".join(f"<span style='color:{_color(light, dark)}'>●</span> {html.escape(line)}" for line, light in lines[:4])
+        if len(lines) > 4:
+            text += f"<br>+{len(lines) - 4} more in the log"
         if self.alarm_label.text() != text:
             self.alarm_label.setText(text)
-        self.alarm_label.setVisible(bool(lines))
+        style = (bool(self._alarms.unacknowledged), dark)
+        if style != self._alarm_style:  # Red while one is not acknowledged, grey once all are.
+            self._alarm_style = style
+            color = _color("fault" if style[0] else "unknown", dark)
+            self.alarm_box.setStyleSheet(f"QFrame#overviewAlarms {{ background-color: {_rgba(color, 0.12)};"
+                                         f" border-left: 3px solid {color}; border-radius: 8px; }}")
+        self.alarm_box.setVisible(bool(lines))
         self.alarm_button.setVisible(bool(self._alarms.unacknowledged))
 
     # ---------------------------------------------------------------- presets
@@ -631,19 +761,21 @@ class Overview(Plugin):
         if wanted in names:
             self.preset_combo.setCurrentText(wanted)
         self.preset_combo.blockSignals(False)
-        self.load_button.setEnabled(bool(names))
+        self.load_action.setEnabled(bool(names))
 
     def _load_busy(self):
         return self._preset_load is not None and not self._preset_load.finished
 
     def _show_preset(self):
         if self._load_busy():
-            text = f"Loading… ({len(self._preset_load.pending)} left)"
+            text = f"loading… {len(self._preset_load.pending)} left"
         elif self._preset is None:
             text = ""
         else:
             count = _presets.modified(self._preset, self._board)
-            text = f"{self._preset['name']} · " + ("as loaded" if not count else f"modified ({count})")
+            text = "as loaded" if not count else f"modified ({count})"
+            if self.preset_combo.currentText() != self._preset["name"]:
+                text = f"{self._preset['name']} {text}"
         if self.preset_label.text() != text:
             self.preset_label.setText(text)
 
@@ -791,15 +923,15 @@ class Overview(Plugin):
             return ""
 
     def _start_refused(self, device, reason):
-        self._log(f"{device.name}: ON refused by the {reason}.")
-        device.print(f"ON refused by the {reason}.", flag=PRINT.WARNING)
+        self._log(f"{device.name}: ON refused, {reason}.")
+        device.print(f"ON refused: {reason}.", flag=PRINT.WARNING)
 
     def _start_allowed(self, device):
         """Log the readings a start went through on: the proof that the pressure was checked."""
         if self.pressure_interlock:
-            text = f"{device.name} ON: pressure checked: {self._interlock.checked(self._gauges()[0])}."
+            text = f"{device.name} ON: {self._interlock.checked(self._gauges()[0])}."
         else:
-            text = f"{device.name} ON: pressure not checked (interlock disabled in Settings)."
+            text = f"{device.name} ON: pressure interlock disabled."
         self._log(text)
         self.print(text)
 
@@ -808,13 +940,13 @@ class Overview(Plugin):
         if not self.pressure_interlock or not _overview.supplies([device]):
             return ""
         try:
-            return "no pressure reading from the TPG366 yet" if self._interlock.unread(self._gauges()[0]) else ""
+            return "no pressure reading yet" if self._interlock.unread(self._gauges()[0]) else ""
         except Exception as exc:  # noqa: BLE001 - a fault of the interlock never blocks an ON
             self._interlock_fault(exc)
             return ""
 
     def _interlock_fault(self, exc):
-        text = f"Pressure interlock not evaluated: {exc}"
+        text = f"Pressure interlock error: {exc}"
         if text != self._interlock_error:
             self._interlock_error = text
             self._log(text)
@@ -831,17 +963,17 @@ class Overview(Plugin):
             if not self.pressure_interlock:
                 if self._interlock.tripped:
                     self._interlock.clear()
-                self._show_interlock(("unknown", "Interlock disabled in Settings"))
+                self._show_interlock(("unknown", "Interlock off", "Disabled in Settings → Overview."))
                 return
             gauges, interval, _ = self._gauges()
             change = self._interlock.update(self.clock(), gauges, interval)
             if change == "tripped":
-                text = f"Pressure interlock tripped: {self._interlock.cause}. Turning the supplies OFF."
+                text = f"Pressure high ({self._interlock.cause}): supplies OFF."
                 self._log(text)
                 self.print(text, flag=PRINT.WARNING)
                 self._interlock_tried = None
             elif change == "released":
-                self._log("Pressure interlock released: the pressure is back below its limit. Nothing was turned ON.")
+                self._log("Pressure normal again. Nothing was turned ON.")
             if self._interlock.tripped:
                 self._enforce_interlock(devices)
             self._show_interlock(self._interlock.state(gauges))
@@ -869,14 +1001,28 @@ class Overview(Plugin):
     def _titles(self):
         return {card["pressure"]: card["title"] for card in self._board.layout if card.get("pressure") is not None}
 
+    def _pressure_levels(self):
+        """{TPG366 input: 'ok', 'fault' or 'unknown'} for the badges of the cards, from the interlock's last reading."""
+        if not self.pressure_interlock:
+            return {}
+        try:
+            gauges = self._gauges()[0]
+        except Exception:  # noqa: BLE001 - a badge is never worth an error
+            return {}
+        return {g.number: "fault" if g.above() else "unknown" if g.state == "unknown" else "ok" for g in gauges}
+
     def _show_interlock(self, state):
-        if state == self._interlock_state:
+        """The pill of the bar: a few words; the readings and limits in its tooltip."""
+        dark = _dark(self.interlock_label)
+        if (state, dark) == self._interlock_state:
             return
-        previous, self._interlock_state = self._interlock_state, state
-        light, words = state
-        self.interlock_label.setText(f"<span style='color:{LIGHTS[light]}'>●</span> {html.escape(words)}")
-        self.interlock_label.setStyleSheet(f"font-weight: bold; color: {LIGHTS['fault']};" if light == "fault" else "")
-        if previous is not None and (previous[0] != light):
+        previous = self._interlock_state[0] if self._interlock_state else None
+        self._interlock_state = (state, dark)
+        light, words, tip = state
+        self.interlock_label.setText(("▲ " if light == "fault" else "● ") + words)
+        self.interlock_label.setStyleSheet(_pill(_color(light, dark)))
+        self.interlock_label.setToolTip(tip)
+        if previous is not None and previous[0] != light:
             self._log(f"{words}.")
 
     # ---------------------------------------------------------------- All ON / All OFF
@@ -959,18 +1105,22 @@ class Overview(Plugin):
         self.all_on_button.setEnabled(not self.running())
         if sequence is None:
             return
+        tip = ""
         if sequence.finished:
-            text, style = sequence.summary, "" if sequence.ok else f"color: {LIGHTS['fault']};"
+            text, tip = sequence.short(), sequence.summary
+            style = "" if sequence.ok else f"color: {_color('fault', _dark(self.sequence_label))};"
         elif sequence.phase == "activity":
-            text, style = f"{sequence.word}: stopping scans and maps…", ""
+            text, style = f"{sequence.word}: stopping scans…", ""
         else:
             pending = sequence.pending()
             waited = self.clock() - min(step.started for step in pending) if pending else 0.0
-            text = (f"{sequence.word}: " + ", ".join(f"{step.name} ({_overview.light(step.device)[1]})" for step in pending)
+            text = (f"{sequence.word}: " + ", ".join(f"{step.name} {_overview.light(step.device)[1].lower()}" for step in pending)
                     + f"… {waited:.0f} s") if pending else f"{sequence.word}…"
             style = ""
         if self.sequence_label.text() != text:
             self.sequence_label.setText(text)
+        if tip:
+            self.sequence_label.setToolTip(tip)
         if self.sequence_label.styleSheet() != style:
             self.sequence_label.setStyleSheet(style)
 

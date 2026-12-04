@@ -383,6 +383,17 @@ class Sequence:
     def ok(self):
         return self.finished and all(step.state in ("done", "skipped") for step in self.steps)
 
+    def short(self):
+        """For the page: 'All ON done', 'All ON: AMPR_B failed', 'All ON: PSU_A failed, 3 not started'."""
+        failed = [step.name for step in self.steps if step.state == "failed"]
+        if failed:
+            idle = sum(step.state == "not started" for step in self.steps)
+            names = ", ".join(failed[:2]) + (f" +{len(failed) - 2}" if len(failed) > 2 else "")
+            return f"{self.word}: {names} failed" + (f", {idle} not started" if idle else "")
+        if any(step.state == "cancelled" for step in self.steps):
+            return f"{self.word} cancelled"
+        return f"{self.word} done"
+
 
 # ---------------------------------------------------------------------------------------------------- pressure interlock
 SUPPLY_KINDS = ("ampr", "psu", "amx", "esi")  # What the interlock turns OFF, and does not let start.
@@ -479,6 +490,11 @@ class Interlock:
         self._above_since = self._below_since = None
 
     def title(self, number):
+        """The chamber of a TPG366 input ('Q1'), or 'P3' when no card names it."""
+        return self.titles.get(number) or f"P{number}"
+
+    def detail(self, number):
+        """For tooltips: 'Q1 (P3)'."""
         name = self.titles.get(number)
         return f"{name} (P{number})" if name else f"P{number}"
 
@@ -516,34 +532,30 @@ class Interlock:
                 return "released"
         return ""
 
-    def describe(self, gauges):
-        return ", ".join(f"{self.title(g.number)} {g.text()} > {pressure(g.limit)}" for g in gauges)
+    def describe(self, gauges, values=True, most=2):
+        """'Q1 2.0e-2 mbar' ('Q1' without ``values``), the first ``most`` gauges, then '+n'."""
+        words = [f"{self.title(g.number)} {g.text()}" if values else self.title(g.number) for g in gauges[:most]]
+        return ", ".join(words) + (f" +{len(gauges) - most}" if len(gauges) > most else "")
 
     def refusal(self, gauges):
-        """Why a supply must not start now, '' when it may."""
+        """Why a supply must not start now, '' when it may: short, it is printed as 'ON refused: …'."""
         above = [g for g in gauges if g.above()]
         if above:
-            return f"pressure interlock: {self.describe(above)}"
+            return f"pressure high ({self.describe(above)})"
         if self.tripped:
-            missing = [self.title(g.number) for g in gauges if g.state == "unknown"]
-            if missing:
-                return f"pressure interlock tripped ({self.cause}); no reading now on {', '.join(missing)}"
-            return f"pressure interlock tripped ({self.cause}); back below for less than {self.RELEASE_S:.0f} s"
+            if any(g.state == "unknown" for g in gauges):
+                return "interlock tripped, no pressure reading"
+            return f"interlock tripped, pressure normal for less than {self.RELEASE_S:.0f} s"
         return ""
 
     def checked(self, gauges):
-        """The readings a start was allowed on, for the log: 'IF1 (P1) 3.7e-01 mbar, … ≤ 1.0e+00 mbar; …'."""
+        """What a start was allowed on, for the log: 'pressure OK', 'pressure OK (Q2 not read)'."""
         if not gauges:
-            return "no gauge watched (Settings)"
-        groups = {}
-        for g in gauges:
-            if g.state != "unknown":
-                groups.setdefault(g.limit, []).append(f"{self.title(g.number)} {g.text()}")
-        parts = [f"{', '.join(names)} ≤ {pressure(limit)}" for limit, names in groups.items()]
-        missing = [self.title(g.number) for g in gauges if g.state == "unknown"]
-        if missing:
-            parts.append(f"no reading on {', '.join(missing)}: not checked")
-        return "; ".join(parts)
+            return "no pressure watched (Settings)"
+        missing = [g for g in gauges if g.state == "unknown"]
+        if len(missing) == len(gauges):
+            return "no pressure reading"
+        return "pressure OK" + (f" ({self.describe(missing, values=False)} not read)" if missing else "")
 
     @staticmethod
     def unread(gauges):
@@ -551,20 +563,25 @@ class Interlock:
         return bool(gauges) and all(g.state == "unknown" for g in gauges)
 
     def state(self, gauges):
-        """(light, words) of the interlock for the page."""
+        """(light, words, tooltip) of the interlock for the page: a few words, the readings in the tooltip."""
         above = [g for g in gauges if g.above()]
-        if self.tripped or above:
-            words = self.describe(above) if above else f"tripped: {self.cause}"
-            return "fault", f"Interlock: {words}" + ("; supplies refused" if self.tripped else "")
+        tip = self.readings(gauges)
+        if above:
+            return "fault", f"Pressure high: {self.describe(above)}", tip + ("\nSupplies OFF; their start is refused." if self.tripped else "")
+        if self.tripped:
+            return "fault", "Interlock tripped", f"{tip}\nTripped on {self.cause}. Supplies refused until the pressure is normal for {self.RELEASE_S:.0f} s."
         if not gauges:
-            return "busy", "Interlock: no gauge watched (Settings)"
-        unknown = [self.title(g.number) for g in gauges if g.state == "unknown"]
+            return "busy", "No pressure watched", "Both thresholds are 0 in Settings → Overview."
+        unknown = [g for g in gauges if g.state == "unknown"]
+        if len(unknown) == len(gauges):
+            return "busy", "No pressure reading", f"{tip}\nThe TPG366 is not read: the interlock protects nothing."
         if unknown:
-            return "busy", f"Interlock: no reading on {', '.join(unknown)}; not protecting them"
-        groups = {}
-        for g in gauges:
-            groups.setdefault(g.limit, []).append(self.title(g.number))
-        return "ok", "Interlock: " + " · ".join(f"{', '.join(names)} ≤ {pressure(limit)}" for limit, names in groups.items())
+            return "busy", f"Not read: {self.describe(unknown, values=False)}", tip
+        return "ok", "Pressure OK", tip
+
+    def readings(self, gauges):
+        """Tooltip: one line per gauge, 'Q1 (P3)  6.7e-3 mbar  (limit 1.0e-2)'."""
+        return "\n".join(f"{self.detail(g.number)}: {g.text()} (limit {pressure(g.limit)})" for g in gauges)
 
 
 class StartGuard:

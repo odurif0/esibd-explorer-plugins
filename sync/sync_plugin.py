@@ -94,7 +94,7 @@ class Sync(Plugin):
 
     name = "Sync"
     pluginType = PLUGINTYPE.CONTROL
-    version = "0.6.4"
+    version = "0.6.5"
     supportedVersion = "1.0"
     iconFile = "sync.png"
     STATE_FILE = "Sync.json"

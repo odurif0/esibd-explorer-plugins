@@ -10,15 +10,15 @@ privately. The plugin imports no other plugin.
 
 ## Page
 
-- **All OFF** and **All ON** at the top, with the progress of the running sequence.
-- **Preset**: a list, **Load…** and **Save…**, and how many setpoints differ from the loaded one.
-- **Interlock**: the state of the pressure interlock (below), under the buttons.
+- **Bar**: **All OFF** and **All ON**, the pressure (`Pressure OK`, red `Pressure high: Q1 2.0e-2 mbar`;
+  each gauge and its limit in the tooltip), the running sequence in a few words, then the **Preset** list with
+  how many setpoints differ from the loaded one, and **⋯** to load or save one.
 - **Alarms**, when there are any, with **Acknowledge**.
-- **Devices**: one light per device plugin, as its plugin reports it: green ON, grey OFF, orange
+- **Devices**: one chip per device plugin, as its plugin reports it: green ON, grey OFF, orange
   while starting, stopping, ramping or while the ESI HV discharges, red when its plugin cannot
   confirm its state (communication lost, shutdown unconfirmed, error). Click a device to open its tab.
 - **Cards**, in beam order: Source, Funnel 1, Funnel 2, Q1, Q2, Q3, Q4, Detector. Each chamber shows
-  its pressure (TPG366 P1–P6) and the values read back by the devices. A setpoint not reached yet is shown in small
+  its pressure (TPG366 P1–P6, in mbar; red above its interlock limit) and the values read back by the devices. A setpoint not reached yet is shown in small
   (`set 112.0`). A value the device cannot vouch for (device OFF, output OFF, invalid reading)
   shows `—`, never 0 or an old value.
   - Source: spray current with its window (30–60 nA), HV1 read on the electrospray connector, heater target.
@@ -28,7 +28,7 @@ privately. The plugin imports no other plugin.
     `Q2 · MScan map` while MScan scans that quadrupole.
   - A channel not created yet (e.g. `Q3_DC`) shows `—`; its tooltip names it.
   - Detector: current, with the last 30 minutes.
-- **Footer**: MScan, Transmission and Sync activity, then the last event.
+- **Footer**: MScan, Transmission and Sync activity, then the last event (the whole line in the log).
 
 ## All ON
 
@@ -58,8 +58,8 @@ the cards show, and the complete timing of each AMX (frequency, pulse widths, pu
 a current limit, the ESI HV or heater, limits, names or equations, and loading one turns nothing ON. It also records the
 pressures, the detector and the spray current at the time of saving, as a reference that is never applied.
 
-- **Save…** asks for a name and an optional comment, and writes `<Explorer config path>/Overview/<name>.json`.
-- **Load…** shows what would change, output by output. Outputs the preset does not hold are left as they are
+- **⋯ → Save preset…** asks for a name and an optional comment, and writes `<Explorer config path>/Overview/<name>.json`.
+- **⋯ → Load preset…** shows what would change, output by output. Outputs the preset does not hold are left as they are
   and listed; outputs of the preset that do not exist now are listed. Every value is first checked against the Min and
   Max of its channel: one outside and nothing is written. After **Apply**, the setpoints are written through the device plugins
   in beam order, a device that is ramping or switching is waited for (30 s), and a value its plugin does not take is
@@ -96,13 +96,13 @@ When a watched gauge is above its limit for 3 s (at least 1.5 TPG366 intervals; 
 trips), the supplies that are ON (ESI, AMX, PSU, AMPR) are turned OFF at once, after the scans, maps
 and Transmission are told to stop. The TPG366 and the DMMR stay ON, so the pressure is watched. While a
 reading is above the limit, an OFF supply cannot be turned ON, from its own button, All ON or
-Transmission: the refusal is printed. Every start that goes through is printed with the readings
-checked, e.g. `AMPR_A ON: pressure checked: Q1 (P3) 6.7e-3 mbar, … ≤ 1.0e-2 mbar`. Nothing restarts by itself when the pressure is back below for
+Transmission: `ON refused: pressure high (Q1 2.0e-2 mbar).` Every start that goes through is printed:
+`AMPR_A ON: pressure OK.` Nothing restarts by itself when the pressure is back below for
 3 s on every watched gauge. A gauge over range counts as above. The funnels run at 0.38 mbar, so
 they have their own limit.
 
 A gauge that cannot be read (TPG366 OFF, sensor error, no sample for 15 s) neither trips nor releases
-the interlock: the line reads `no reading on …; not protecting them`. While tripped, a start stays
+the interlock: the bar reads `No pressure reading` (or `Not read: Q2`) in orange. While tripped, a start stays
 refused until a reading shows the pressure below. A device left ON by a crash reconnects first, then
 goes OFF if the pressure is too high. The interlock needs the Overview to be enabled, and the TPG366 ON.
 
