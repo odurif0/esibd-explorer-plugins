@@ -29,7 +29,7 @@ network (17 folders).
 
 ## Quick Start
 
-1. **Download the latest release** `esibd-explorer-plugins-v0.6.3.zip` from the
+1. **Download the latest release** `esibd-explorer-plugins-v0.6.4.zip` from the
    [Releases page](https://github.com/odurif0/esibd-explorer-plugins/releases).
 
 2. **Extract the zip** into your ESIBD Explorer `plugins` folder.
@@ -74,7 +74,8 @@ To optimize the transmission through the inlet, funnel and quadrupoles, see
 steps, and measures only while the spray current is stable.
 
 To see the beamline on one page, see [Overview](overview/README.md): one card per chamber with its
-pressure, read-only; **All ON** and **All OFF** press each device's own ON button, one after the other.
+pressure, **All ON** and **All OFF**, presets of the setpoints, alarms, and a pressure interlock that turns
+the supplies OFF and refuses their start above a limit set in Settings.
 
 To copy the lab data to a network folder (`\\hive\esi` by default), see [Sync](sync/README.md):
 one way, `conf` and `data`, every hour and after each new scan file; nothing is ever deleted.

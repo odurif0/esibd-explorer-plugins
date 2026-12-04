@@ -2,7 +2,10 @@
 
 A device is reached only through what its plugin shows in Explorer: its ON button (``onAction`` in the device
 bar), the state of its controller and its channels. Nothing here talks to a controller or a worker, and nothing
-is ever written to a channel: the Overview v1 only reads, and All ON / All OFF press the devices' own buttons.
+is ever written to a channel here (only a preset does, in ``_presets.py``): All ON / All OFF press the devices' own
+buttons.
+The pressure interlock (user, 2026-12-02) turns the supplies OFF by those same buttons above a pressure threshold
+and refuses their start, at their public ``setOn``, while the pressure is above it.
 SPDX-License-Identifier: MIT
 """
 from __future__ import annotations
@@ -153,21 +156,36 @@ def reached(device, on):
         return is_on(device) and connected(device)
     if is_on(device):
         return False
-    return main_state(device) != ESI_STOPPING or _esi_discharging(device)
+    if main_state(device) == ESI_STOPPING:
+        return _esi_discharging(device)
+    return not live(device)
+
+
+def live(device):
+    """ON, or a supply still connected while its button shows OFF (Explorer's "Initialize all communication"
+    connects without ON; a PSU then lets its outputs be switched ON from its panel)."""
+    return is_on(device) or (kind(getattr(device, "name", "")) in SUPPLY_KINDS and connected(device))
 
 
 def press(device, on):
-    """Click the device's ON button, as the operator would, when it does not show ``on`` already."""
+    """Click the device's ON button, as the operator would, when it does not show ``on`` already. A supply connected
+    while its button shows OFF is given the OFF its button would give: its own ``setOn(False)``."""
     action = getattr(device, "onAction", None)
-    if action is None or bool(action.state) == on:
+    if action is None:
         return False
-    action.trigger()
-    return True
+    if bool(action.state) != on:
+        action.trigger()
+        return True
+    if not on and live(device):
+        device.setOn(False)
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------------------------------- All ON / OFF
 FINAL = ("done", "skipped", "failed", "not started", "cancelled")
 READERS = ("dmmr", "tpg366")  # All OFF: pressed once every supply is OFF (or failed), so the descent is watched.
+GOES_ON = ("ampr",)  # All ON goes on past a device of these kinds that fails to start (user, 2026-12-04).
 
 
 @dataclass
@@ -179,14 +197,17 @@ class Step:
     pressed_at: float | None = None
     presses: int = 0
     note: str = ""
+    blocks: bool = True  # All ON: its failure stops the sequence.
+    held_since: float | None = None  # All ON: since when it waits for ``hold`` (the first pressure reading).
 
 
 @dataclass
 class Sequence:
-    """All ON or All OFF, advanced by ``tick`` on the Qt thread, never blocking.
+    """All ON or All OFF (or the interlock's OFF), advanced by ``tick`` on the Qt thread, never blocking.
 
     All ON presses one ON button at a time, in beam order, once the device is idle, waits until it is connected,
-    and stops at the first failure. All OFF (user, 2026-11-22: in parallel) first stops scans and maps (5 s at
+    and stops at the first failure, except that of an AMPR (``GOES_ON``): it is reported and the next device starts.
+    A supply waits first, HOLD_S at most, while ``hold`` says so (the TPG366 has not been read yet). All OFF (user, 2026-11-22: in parallel) first stops scans and maps (5 s at
     most), then presses the OFF button of every supply at once (ESI, AMX, PSU, AMPR, in that order within the same
     instant) and, once they are all OFF or failed, those of the readers (DMMR, TPG366). A device that fails or
     hangs never holds the others; it is reported. The ESI counts as OFF once its outputs are verified OFF: its HV
@@ -199,8 +220,12 @@ class Sequence:
     stop_activity: object = None  # All OFF: stops scans and maps (called once).
     activity: object = None  # All OFF: what still runs ('' when stopped).
     log: object = print
+    title: str = ""  # "Interlock OFF"; "" for All ON / All OFF.
+    refusal: object = None  # All ON: why this device must not start now ('' to go ahead).
+    hold: object = None  # All ON: what this device waits for before its press ('' to go ahead).
     steps: list = field(init=False)
     TIMEOUT_S = 180.0  # Per device: a worker's first launch takes ~30 s, ramps take their time.
+    HOLD_S = 20.0  # All ON: the TPG366 is ON; its first sample comes within a few seconds.
     ACTIVITY_S = 5.0  # Scans and maps get this long to stop before the devices go OFF anyway.
     RETRY_S = 3.0  # An OFF ignored during a transition is pressed again, PRESSES times at most.
     PRESSES = 3
@@ -223,7 +248,7 @@ class Sequence:
 
     @property
     def word(self):
-        return "All ON" if self.on else "All OFF"
+        return self.title or ("All ON" if self.on else "All OFF")
 
     def pending(self):
         """The devices being waited for now."""
@@ -237,13 +262,13 @@ class Sequence:
         if self.phase == "activity":
             if not self.activity_stopped:
                 self.activity_stopped = True
-                self.log("All OFF: stopping scans and maps.")
+                self.log(f"{self.word}: stopping scans and maps.")
                 self.stop_activity()
             running = self.activity() if callable(self.activity) else ""
             if running and now - self.started < self.ACTIVITY_S:
                 return
             if running:
-                self.log(f"All OFF: {running} still running after {self.ACTIVITY_S:.0f} s; the devices go OFF anyway.")
+                self.log(f"{self.word}: {running} still running after {self.ACTIVITY_S:.0f} s; the devices go OFF anyway.")
             self.phase = "devices"
         while self.group < len(self.groups):
             steps = self.groups[self.group]
@@ -253,7 +278,7 @@ class Sequence:
             for step in steps:  # All OFF: every supply of the group in the same tick.
                 if step.state not in FINAL:
                     self._advance(step, now)
-            if self.on and any(step.state == "failed" for step in steps):
+            if self.on and any(step.state == "failed" and step.blocks for step in steps):
                 for rest in self.steps:
                     if rest.state == "waiting":
                         rest.state = "not started"
@@ -280,28 +305,42 @@ class Sequence:
             return self._fail(step, problem)
         if on:
             if step.pressed_at is None and not busy(device):
+                refused = self.refusal(device) if callable(self.refusal) else ""
+                if refused:
+                    return self._fail(step, refused, blocks=True)
+                waiting = self.hold(device) if callable(self.hold) else ""
+                if waiting:
+                    if step.held_since is None:
+                        step.held_since = now
+                        self.log(f"{self.word}: {step.name} waits: {waiting}.")
+                    if now - step.held_since > self.HOLD_S:
+                        return self._fail(step, f"{waiting} after {self.HOLD_S:.0f} s", blocks=True)
+                    return
                 if press(device, True):
                     step.presses += 1
-                    self.log(f"All ON: {step.name} ON pressed.")
+                    self.log(f"{self.word}: {step.name} ON pressed.")
                 step.state, step.pressed_at = "pressed", now  # Or it showed ON already and is connecting.
             elif (step.pressed_at is not None and not is_on(device) and not busy(device)
                   and now - step.pressed_at > self.RETRY_S):
                 return self._fail(step, "its ON button went back OFF")
-        elif is_on(device) and (step.presses == 0 or (not busy(device) and step.presses < self.PRESSES
-                                                       and now - step.pressed_at > self.RETRY_S)):
+        elif live(device) and (step.presses == 0 and not (busy(device) and not is_on(device))
+                               or (not busy(device) and step.presses < self.PRESSES and now - step.pressed_at > self.RETRY_S)):
             press(device, False)
             step.presses += 1
             step.state, step.pressed_at = "pressed", now
-            self.log(f"All OFF: {step.name} OFF pressed" + (f" again ({step.presses})" if step.presses > 1 else "") + ".")
+            self.log(f"{self.word}: {step.name} OFF pressed" + (f" again ({step.presses})" if step.presses > 1 else "") + ".")
         elif step.pressed_at is None:
             step.state, step.pressed_at = "pressed", now  # Shows OFF already; its plugin finishes the transition.
         if now - step.started > self.TIMEOUT_S:
             return self._fail(step, f"not {target} after {self.TIMEOUT_S:.0f} s ({light(device)[1]})")
         return
 
-    def _fail(self, step, note):
+    def _fail(self, step, note, blocks=None):
+        """``blocks`` None: an AMPR that does not start lets All ON go on; a refusal or a hold always stops it."""
         step.state, step.note = "failed", note
-        self.log(f"{self.word}: {step.name} failed: {note}.")
+        step.blocks = not (self.on and kind(step.name) in GOES_ON) if blocks is None else blocks
+        going_on = self.on and not step.blocks
+        self.log(f"{self.word}: {step.name} failed: {note}." + (" The next devices start." if going_on else ""))
 
     @staticmethod
     def _record(device):
@@ -343,6 +382,241 @@ class Sequence:
     @property
     def ok(self):
         return self.finished and all(step.state in ("done", "skipped") for step in self.steps)
+
+
+# ---------------------------------------------------------------------------------------------------- pressure interlock
+SUPPLY_KINDS = ("ampr", "psu", "amx", "esi")  # What the interlock turns OFF, and does not let start.
+# Two limits (user, 2026-12-02), because the funnels always run above 1e-2. Normal pressures (TPG366 histories of
+# 2026-09-25 to 11-19, 152 h): funnels 0.37 to 0.38 mbar (±1.3 %), Q1 6.7e-3, Q2 1e-5, Q3 5e-4, Q4 2e-6 mbar.
+# - Q1 to Q4: 1e-2 (the user's). Q1 runs at two thirds of it. Order of magnitude: in N2 no DC discharge sustains itself
+#   below about 0.17 mbar·cm (Paschen, textbook constants), i.e. 1.1e-2 mbar over 15 cm. The real gaps are not known
+#   here, and an RF discharge does not follow that curve.
+# - Funnels: 1 mbar, 2.6 times their normal pressure. An anomaly limit (lost pump, open inlet), NOT a discharge limit:
+#   their geometry and RF amplitude are not known here. On 2026-10-05 they read 3.6 and 3.1 mbar with Q1 at 4.5e-2
+#   (16 s recorded, pump-down or leak): both limits would have tripped.
+PRESSURE_LIMIT = 1e-2  # mbar, TPG366 inputs 3 to 6: Q1 to Q4.
+FUNNEL_LIMIT = 1.0  # mbar, TPG366 inputs 1 and 2: the funnels.
+PRESSURE_GAUGES = (3, 4, 5, 6)
+FUNNEL_GAUGES = (1, 2)
+
+
+def supplies(devices):
+    """The devices the interlock protects: ESI, AMX, PSU, AMPR (those with an ON button)."""
+    return [d for d in managed(devices, False) if kind(d.name) in SUPPLY_KINDS]
+
+
+def limits(pressure_limit, funnel_limit):
+    """{TPG366 input: limit in mbar}; a limit of 0 (or less, or not a number) does not watch its gauges."""
+    found = {}
+    for numbers, value in ((FUNNEL_GAUGES, finite(funnel_limit)), (PRESSURE_GAUGES, finite(pressure_limit))):
+        if value is not None and value > 0:
+            found.update(dict.fromkeys(numbers, value))
+    return found
+
+
+@dataclass(frozen=True)
+class Gauge:
+    """One TPG366 input as its channel reports it. ``unknown``: no valid reading (OFF, error, not connected, stale)."""
+
+    number: int
+    limit: float
+    state: str = "unknown"  # ok, over (gauge overrange), under (underrange), unknown
+    value: float | None = None
+    status: str = ""
+
+    def above(self):
+        return self.state == "over" or (self.state == "ok" and self.value is not None and self.value > self.limit)
+
+    def text(self):
+        if self.state == "ok":
+            return pressure(self.value)
+        return {"over": "over range", "under": "under range"}.get(self.state, self.status or "no reading")
+
+
+def read_gauges(tpg, watched, fresh=True):
+    """The TPG366 inputs of ``watched`` ({input: limit}); all unknown when the TPG366 is not read (``fresh`` False:
+    stale). A gauge over range is above any limit, one under range below."""
+    channels = {}
+    for channel in (tpg.getChannels() if tpg is not None else ()):
+        channels.setdefault(getattr(channel, "input", None), channel)
+    live = tpg is not None and connected(tpg) and fresh
+    gauges = []
+    for number, limit in watched.items():
+        channel = channels.get(number)
+        status = str(getattr(channel, "status", "") or "").strip()
+        if channel is None or not live:
+            gauges.append(Gauge(number, limit, status=status or "no reading"))
+            continue
+        value = finite(channel.value)
+        if status.lower() == "overrange":
+            gauges.append(Gauge(number, limit, "over", status=status))
+        elif status.lower() == "underrange":
+            gauges.append(Gauge(number, limit, "under", status=status))
+        elif status.upper() in ("OK", "") and value is not None:
+            gauges.append(Gauge(number, limit, "ok", value, status))
+        else:
+            gauges.append(Gauge(number, limit, status=status or "no reading"))
+    return gauges
+
+
+class Interlock:
+    """Above its limit for TRIP_S: tripped, the supplies are turned OFF and may not start. Back below on every
+    watched gauge for RELEASE_S: released; nothing restarts by itself. A pressure that cannot be read neither trips
+    nor releases: it is shown, and a start is refused only while a reading says the pressure is too high."""
+
+    TRIP_S = 3.0  # And at least 1.5 TPG366 intervals: one bad sample never trips.
+    RELEASE_S = 3.0
+    STALE_S = 15.0  # No new TPG366 sample for this long (or 5 of its intervals): its values are not a reading.
+
+    def __init__(self):
+        self.titles = {}  # TPG366 input → chamber, from the cards.
+        self._values, self._values_at = None, None
+        self.clear()
+
+    def clear(self):
+        self.tripped = False
+        self.cause = ""
+        self._above_since = self._below_since = None
+
+    def title(self, number):
+        name = self.titles.get(number)
+        return f"{name} (P{number})" if name else f"P{number}"
+
+    def fresh(self, tpg, now):
+        """False when the TPG366 plugin has had no new sample for too long (its values then mean nothing)."""
+        controller = getattr(tpg, "controller", None)
+        values = getattr(controller, "values", None)
+        if values is None:
+            return True
+        if values is not self._values:
+            self._values, self._values_at = values, now
+        interval = finite(getattr(controller, "interval_s", None)) or 1.0
+        return now - self._values_at <= max(self.STALE_S, 5 * interval)
+
+    def update(self, now, gauges, interval=1.0):
+        """One refresh: '' or the change, 'tripped' or 'released'. ``interval``: the TPG366's reading interval."""
+        above = [g for g in gauges if g.above()]
+        if above:
+            self._below_since = None
+            if self._above_since is None:
+                self._above_since = now
+            if not self.tripped and now - self._above_since >= max(self.TRIP_S, 1.5 * interval):
+                self.tripped, self.cause = True, self.describe(above)
+                return "tripped"
+            return ""
+        self._above_since = None
+        if self.tripped:
+            if any(g.state == "unknown" for g in gauges):
+                self._below_since = None  # No proof that it is below: the supplies stay refused.
+                return ""
+            if self._below_since is None:
+                self._below_since = now
+            if now - self._below_since >= self.RELEASE_S:
+                self.clear()
+                return "released"
+        return ""
+
+    def describe(self, gauges):
+        return ", ".join(f"{self.title(g.number)} {g.text()} > {pressure(g.limit)}" for g in gauges)
+
+    def refusal(self, gauges):
+        """Why a supply must not start now, '' when it may."""
+        above = [g for g in gauges if g.above()]
+        if above:
+            return f"pressure interlock: {self.describe(above)}"
+        if self.tripped:
+            missing = [self.title(g.number) for g in gauges if g.state == "unknown"]
+            if missing:
+                return f"pressure interlock tripped ({self.cause}); no reading now on {', '.join(missing)}"
+            return f"pressure interlock tripped ({self.cause}); back below for less than {self.RELEASE_S:.0f} s"
+        return ""
+
+    def checked(self, gauges):
+        """The readings a start was allowed on, for the log: 'IF1 (P1) 3.7e-01 mbar, … ≤ 1.0e+00 mbar; …'."""
+        if not gauges:
+            return "no gauge watched (Settings)"
+        groups = {}
+        for g in gauges:
+            if g.state != "unknown":
+                groups.setdefault(g.limit, []).append(f"{self.title(g.number)} {g.text()}")
+        parts = [f"{', '.join(names)} ≤ {pressure(limit)}" for limit, names in groups.items()]
+        missing = [self.title(g.number) for g in gauges if g.state == "unknown"]
+        if missing:
+            parts.append(f"no reading on {', '.join(missing)}: not checked")
+        return "; ".join(parts)
+
+    @staticmethod
+    def unread(gauges):
+        """True while no watched gauge has a reading (the TPG366 is OFF, connecting, or not read yet)."""
+        return bool(gauges) and all(g.state == "unknown" for g in gauges)
+
+    def state(self, gauges):
+        """(light, words) of the interlock for the page."""
+        above = [g for g in gauges if g.above()]
+        if self.tripped or above:
+            words = self.describe(above) if above else f"tripped: {self.cause}"
+            return "fault", f"Interlock: {words}" + ("; supplies refused" if self.tripped else "")
+        if not gauges:
+            return "busy", "Interlock: no gauge watched (Settings)"
+        unknown = [self.title(g.number) for g in gauges if g.state == "unknown"]
+        if unknown:
+            return "busy", f"Interlock: no reading on {', '.join(unknown)}; not protecting them"
+        groups = {}
+        for g in gauges:
+            groups.setdefault(g.limit, []).append(self.title(g.number))
+        return "ok", "Interlock: " + " · ".join(f"{', '.join(names)} ≤ {pressure(limit)}" for limit, names in groups.items())
+
+
+class StartGuard:
+    """Refuses the start of a supply while ``refusal()`` says so, at the plugin's public ``setOn`` (its ON button, the
+    button of its tab, All ON, Transmission's bring-up all end there). An OFF always goes through, as does a crash
+    resume, which only reconnects (the interlock then turns the supply OFF if the pressure is too high). ``allowed``
+    is told of every start that goes through, so that the log shows the readings checked. ``remove`` gives every
+    device its own ``setOn`` back."""
+
+    def __init__(self, refusal, refused, allowed=None):
+        self.refusal, self.refused, self.allowed = refusal, refused, allowed
+        self._guarded = []  # (device, wrapper)
+
+    def install(self, device):
+        wrapped = device.__dict__.get("setOn")
+        if any(d is device and w is wrapped for d, w in self._guarded):
+            return
+        original = device.setOn
+
+        def guarded(on=None, *args, **kwargs):
+            # A click has already toggled the button (setOn(None)); an explicit ON of a device already ON is no start.
+            starting = is_on(device) if on is None else bool(on) and not is_on(device)
+            if starting and not _flag(getattr(device, "controller", None), "resume_session"):
+                reason = self.refusal(device)
+                if reason:
+                    self._back_off(device)
+                    return self.refused(device, reason)
+                if callable(self.allowed):
+                    try:
+                        self.allowed(device)
+                    except Exception:  # noqa: BLE001 - a log line never stops a start
+                        pass
+            return original(on, *args, **kwargs)
+
+        device.setOn = guarded
+        self._guarded.append((device, guarded))
+
+    @staticmethod
+    def _back_off(device):
+        """The button was toggled by the click: show the device OFF again, without any command."""
+        action = getattr(device, "onAction", None)
+        if action is not None and action.state:
+            action.state = False  # StateAction: the setter only redraws the icon; only triggered sends commands.
+        sync = getattr(device, "_sync_local_on_action", None)
+        if callable(sync):
+            sync()
+
+    def remove(self):
+        for device, wrapper in self._guarded:
+            if device.__dict__.get("setOn") is wrapper:
+                del device.setOn
+        self._guarded = []
 
 
 # ---------------------------------------------------------------------------------------------------- channels

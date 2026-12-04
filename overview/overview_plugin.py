@@ -1,12 +1,14 @@
 """Overview: one page that shows the beamline and turns every device ON or OFF.
 
 User request (2026-11-22): a unified, simple page with the essential parameters, one card per chamber in beam
-order with its pressure, and a general ON/OFF. Version 1 only reads: it never writes a channel. All ON and All OFF
+order with its pressure, and a general ON/OFF. Only loading a preset writes setpoints. All ON and All OFF
 press each device's own ON button, as the operator would in Explorer's device bar. All ON: one device after the
 other in beam order, after a confirmation, stopping at the first failure. All OFF: no confirmation; scans and maps
 stop first, then every supply's OFF is pressed at once (ESI, AMX, PSU, AMPR), the readers (DMMR, TPG366) once the
 supplies are OFF; a device that fails or hangs never holds the others. A device's
-lights and states are those its plugin reports. Logic without Qt in ``_runtime/_overview.py``; events in
+lights and states are those its plugin reports. Pressure interlock (user, 2026-12-02): above a pressure limit (Settings:
+1e-2 mbar for Q1–Q4, 1 mbar for the funnels) the supplies that are ON are turned OFF and an OFF one may not start.
+Logic without Qt in ``_runtime/_overview.py``; events in
 <Explorer data path>/logs/overview/overview.log.
 SPDX-License-Identifier: MIT
 """
@@ -24,13 +26,14 @@ import time
 
 from PyQt6.QtCore import QPointF, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPalette, QPen, QPixmap, QPolygonF
-from PyQt6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox, QPushButton, QScrollArea,
-                             QSizePolicy, QStyle, QToolButton, QVBoxLayout, QWidget)
+from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout,
+                             QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStyle,
+                             QTableWidget, QTableWidgetItem, QToolButton, QVBoxLayout, QWidget)
 
-from esibd.core import PLUGINTYPE, PRINT
+from esibd.core import PARAMETERTYPE, PLUGINTYPE, PRINT, parameterDict
 from esibd.plugins import Plugin, Scan
 
-_RUNTIME_FILES = ("__init__.py", "_overview.py")
+_RUNTIME_FILES = ("__init__.py", "_overview.py", "_presets.py", "_alarms.py")
 
 
 def _load_runtime():
@@ -48,14 +51,14 @@ def _load_runtime():
             module = importlib.util.module_from_spec(spec)
             sys.modules[name] = module
             spec.loader.exec_module(module)
-        return importlib.import_module(f"{name}._overview")
+        return tuple(importlib.import_module(f"{name}.{module}") for module in ("_overview", "_presets", "_alarms"))
     except BaseException:
         for key in [key for key in sys.modules if key == name or key.startswith(name + ".")]:
             sys.modules.pop(key, None)
         raise
 
 
-_overview = _load_runtime()
+_overview, _presets, _alarms = _load_runtime()
 
 
 def providePlugins():
@@ -247,18 +250,24 @@ class _Cards(QWidget):
 class Overview(Plugin):
     """The beamline on one page, one card per chamber in beam order, and All ON / All OFF for every device.
 
-    Read-only: the Overview never writes a channel. All ON and All OFF press each device's own ON button, one after
-    the other; a device's state is the one its plugin reports.
+    Only loading a preset writes setpoints, through the device plugins. All ON presses each device's own ON button, one
+    after the other, All OFF those of every supply at once; a device's state is the one its plugin reports. Pressure interlock (Settings): above its limit on a gauge,
+    the supplies (ESI, AMX, PSU, AMPR) are turned OFF and may not start until it is back below.
     """
 
     name = "Overview"
     pluginType = PLUGINTYPE.CONTROL
-    version = "0.6.3"
+    version = "0.6.4"
     supportedVersion = "1.0"
     iconFile = "overview.png"
     CONFIG_FILE = "Overview.json"
     REFRESH_MS = 1000
     SEQUENCE_MS = 250
+    INTERLOCK_RETRY_S = 30.0  # A supply still ON above the threshold after an OFF is pressed again.
+    # Values without Explorer's Settings (they replace these attributes once it has loaded them).
+    pressure_interlock = True
+    pressure_limit = _overview.PRESSURE_LIMIT
+    funnel_limit = _overview.FUNNEL_LIMIT
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -272,7 +281,33 @@ class Overview(Plugin):
         self._buttons = {}
         self._states = {}
         self._refresh_error = ""
+        self._interlock = _overview.Interlock()
+        self._guard = _overview.StartGuard(self._start_refusal, self._start_refused, self._start_allowed)
+        self._interlock_error = ""
+        self._interlock_tried = None  # When the supplies were last pressed OFF by the interlock.
+        self._preset = None  # The preset last loaded or saved (its file's content).
+        self._preset_load = None  # A Load in progress.
+        self._alarms = _alarms.Alarms()
+        self._journal = _alarms.Journal()
+        self._load_timer = None
+        self._interlock_state = None
         self.cards = None
+
+    # ---------------------------------------------------------------- settings
+    def getDefaultSettings(self):
+        settings = super().getDefaultSettings()
+        settings[f"{self.name}/Pressure interlock"] = parameterDict(
+            value=True, parameterType=PARAMETERTYPE.BOOL, attr="pressure_interlock",
+            toolTip="Turn the supplies (ESI, AMX, PSU, AMPR) OFF above the pressure threshold, and refuse their start.")
+        settings[f"{self.name}/Pressure threshold (mbar)"] = parameterDict(
+            value=_overview.PRESSURE_LIMIT, minimum=0, maximum=1e3, parameterType=PARAMETERTYPE.EXP,
+            attr="pressure_limit", instantUpdate=False, displayDecimals=1,
+            toolTip="Q1 to Q4 (P3–P6): above it for 3 s, the supplies go OFF and may not start. 0: not watched.")
+        settings[f"{self.name}/Funnel threshold (mbar)"] = parameterDict(
+            value=_overview.FUNNEL_LIMIT, minimum=0, maximum=1e3, parameterType=PARAMETERTYPE.EXP,
+            attr="funnel_limit", instantUpdate=False, displayDecimals=1,
+            toolTip="Funnels (P1, P2), normally at 0.38 mbar: above it for 3 s, the supplies go OFF. 0: not watched.")
+        return settings
 
     # ---------------------------------------------------------------- configuration
     def _config_path(self):
@@ -321,6 +356,16 @@ class Overview(Plugin):
         big.setPointSizeF(max(fixed.pointSizeF(), 9.0) * 1.5)
         big.setBold(True)
         top = QHBoxLayout()
+        self.interlock_label = QLabel("")
+        self.interlock_label.setWordWrap(True)
+        self.alarm_label = QLabel("")
+        self.alarm_label.setWordWrap(True)
+        self.alarm_label.setTextFormat(Qt.TextFormat.RichText)
+        self.alarm_button = QPushButton("Acknowledge")
+        self.alarm_button.setToolTip("Confirm that the alarms have been seen; those still present stay listed.")
+        self.alarm_button.clicked.connect(self.acknowledge_alarms)
+        self.alarm_button.setVisible(False)
+        self.alarm_label.setVisible(False)
         self.all_off_button = QPushButton("■ All OFF")
         self.all_off_button.setToolTip("Turn every device OFF at once: scans and maps stop first, the readers last.")
         self.all_on_button = QPushButton("▶ All ON")
@@ -334,9 +379,25 @@ class Overview(Plugin):
         self.all_on_button.clicked.connect(self.all_on)
         self.sequence_label = QLabel("")
         self.sequence_label.setWordWrap(True)
+        self.preset_combo = QComboBox()
+        self.preset_combo.setToolTip("A saved set of the beamline's setpoints: AMPR voltages, RF amplitudes, AMX timing.")
+        self.preset_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.load_button = QPushButton("Load…")
+        self.load_button.setToolTip("Show what the selected preset would change, then apply it. Nothing is turned ON.")
+        self.save_button = QPushButton("Save…")
+        self.save_button.setToolTip("Save the present setpoints as a preset. Never the current limits, the ESI HV or heater.")
+        self.load_button.clicked.connect(self.load_preset)
+        self.save_button.clicked.connect(self.save_preset)
+        self.preset_label = _dim(QLabel(""))
         top.addWidget(self.all_off_button)
         top.addWidget(self.all_on_button)
+        top.addWidget(self.preset_combo)
+        top.addWidget(self.load_button)
+        top.addWidget(self.save_button)
+        top.addWidget(self.preset_label)
+        top.addSpacing(10)
         top.addWidget(self.sequence_label, 1)
+        self._fill_presets()
         self.device_row = QHBoxLayout()
         self.device_row.setSpacing(2)
         self.device_row.addStretch(1)
@@ -353,6 +414,11 @@ class Overview(Plugin):
         self.log_label.setWordWrap(True)
         main = QVBoxLayout()
         main.addLayout(top)
+        main.addWidget(self.interlock_label)
+        alarms = QHBoxLayout()
+        alarms.addWidget(self.alarm_label, 1)
+        alarms.addWidget(self.alarm_button)
+        main.addLayout(alarms)
         main.addLayout(self.device_row)
         main.addWidget(scroll, 1)
         main.addWidget(self.activity_label)
@@ -366,6 +432,8 @@ class Overview(Plugin):
         self._timer.start(self.REFRESH_MS)
         self._sequence_timer = QTimer(self)
         self._sequence_timer.timeout.connect(self._tick_sequence)
+        self._load_timer = QTimer(self)
+        self._load_timer.timeout.connect(self._tick_load)
 
     def updateTheme(self):
         super().updateTheme()
@@ -384,6 +452,7 @@ class Overview(Plugin):
         """Once a second on the Qt thread: the latest values only, never a history, never a call to a device."""
         if self._board is None or self.cards is None:
             return
+        self._tick_interlock()
         try:
             devices = self._devices()
             self._board.update(devices, self.pluginManager.DeviceManager.channels())
@@ -394,6 +463,8 @@ class Overview(Plugin):
             for card, view in zip(self.cards.cards, self._board.cards(self._quadrupole_owner())):
                 card.show_view(view, when)
             self._show_activity()
+            self._show_preset()
+            self._tick_alarms(devices)
             self._refresh_error = ""
         except Exception as exc:  # noqa: BLE001 - said once, never raised into Qt's timer
             text = f"Overview not refreshed: {exc}"
@@ -499,8 +570,8 @@ class Overview(Plugin):
                 running.append(scan.name)
         return ", ".join(dict.fromkeys(running))
 
-    def _stop_activity(self):
-        """All OFF, first: the map (as its Stop map button), Transmission, then every scan (Explorer's stopScans)."""
+    def _stop_activity(self, reason="All OFF pressed."):
+        """All OFF or the interlock, first: the map (as its Stop map button), Transmission, then every scan (Explorer's stopScans)."""
         mscan = self._plugin("MScan")
         if mscan is not None and self._map_running(mscan):
             handler = getattr(mscan, "_map_action", None)  # The Map… button: stops a running or starting map.
@@ -509,10 +580,304 @@ class Overview(Plugin):
         transmission = self._plugin("Transmission")
         if transmission is not None:
             if getattr(transmission, "_bringup", None) is not None and callable(getattr(transmission, "cancel_bringup", None)):
-                transmission.cancel_bringup("All OFF pressed.")
+                transmission.cancel_bringup(reason)
             if self._transmission_busy(transmission) and callable(getattr(transmission, "stop_optimization", None)):
                 transmission.stop_optimization()
         self.pluginManager.DeviceManager.stopScans()
+
+    # ---------------------------------------------------------------- alarms and journal
+    def _tick_alarms(self, devices):
+        conditions = {}
+        if self._interlock.tripped:
+            conditions["interlock"] = f"Pressure interlock: {self._interlock.cause}"
+        conditions.update(_alarms.device_faults(devices, self.running()))
+        conditions.update(_alarms.spray(self._board))
+        conditions.update(_alarms.psu_limits(devices))
+        sync = self._plugin("Sync")
+        if sync is not None:
+            conditions.update(_alarms.sync(sync))
+        self._alarms.update(self.clock(), conditions, self._log)
+        self._show_alarms()
+        outputs = _presets.outputs(self._board)
+        quiet = bool(self._activity_running())
+        source = "preset" if self._load_busy() else ""
+        self._journal.update(self.clock(), _alarms.setpoints(outputs, _presets.amx_devices(self._board)), quiet, source, self._log)
+
+    def acknowledge_alarms(self):
+        self._alarms.acknowledge()
+        self._log("Alarms acknowledged.")
+        self._show_alarms()
+
+    def _show_alarms(self):
+        lines = self._alarms.lines()
+        text = "<br>".join(f"<span style='color:{LIGHTS[light]}'>●</span> {html.escape(line)}" for line, light in lines[:6])
+        if len(lines) > 6:
+            text += f"<br>… and {len(lines) - 6} more (see the log)"
+        if self.alarm_label.text() != text:
+            self.alarm_label.setText(text)
+        self.alarm_label.setVisible(bool(lines))
+        self.alarm_button.setVisible(bool(self._alarms.unacknowledged))
+
+    # ---------------------------------------------------------------- presets
+    def _presets_folder(self):
+        return Path(self.pluginManager.Settings.configPath) / "Overview"
+
+    def _fill_presets(self, select=""):
+        names = _presets.stored(self._presets_folder()) if getattr(self, "pluginManager", None) else []
+        wanted = select or self.preset_combo.currentText()
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.clear()
+        self.preset_combo.addItems(names)
+        if wanted in names:
+            self.preset_combo.setCurrentText(wanted)
+        self.preset_combo.blockSignals(False)
+        self.load_button.setEnabled(bool(names))
+
+    def _load_busy(self):
+        return self._preset_load is not None and not self._preset_load.finished
+
+    def _show_preset(self):
+        if self._load_busy():
+            text = f"Loading… ({len(self._preset_load.pending)} left)"
+        elif self._preset is None:
+            text = ""
+        else:
+            count = _presets.modified(self._preset, self._board)
+            text = f"{self._preset['name']} · " + ("as loaded" if not count else f"modified ({count})")
+        if self.preset_label.text() != text:
+            self.preset_label.setText(text)
+
+    def save_preset(self):
+        """Save the present setpoints as a preset; asks for a name and a comment."""
+        answer = self._ask_save(self._preset["name"] if self._preset else "")
+        if answer is None:
+            return
+        name, comment = answer
+        try:
+            path = self._presets_folder() / f"{_presets.check_name(name)}.json"
+            if path.exists() and not self._confirm_overwrite(name):
+                return
+            preset = _presets.capture(self._board, name, comment, self.version)
+            _presets.write(path, preset)
+        except (OSError, ValueError) as exc:
+            self._log(f"Preset not saved: {exc}")
+            self.print(f"Preset not saved: {exc}", flag=PRINT.WARNING)
+            return
+        self._preset = preset
+        self._fill_presets(preset["name"])
+        self._log(f"Preset {preset['name']} saved ({len(preset['outputs'])} outputs, {len(preset['amx'])} AMX).")
+
+    def load_preset(self):
+        """The differences of the selected preset, then, once accepted, the writes."""
+        name = self.preset_combo.currentText()
+        path = self._presets_folder() / f"{name}.json"
+        try:
+            preset = _presets.read(path)
+            difference = _presets.difference(preset, self._board)
+        except (OSError, ValueError) as exc:
+            self._log(f"Preset not loaded: {exc}")
+            self.print(f"Preset not loaded: {exc}", flag=PRINT.WARNING)
+            return
+        busy = self._load_refusal()
+        if not self._confirm_load(preset, difference, busy):
+            return
+        busy = self._load_refusal()  # It may have changed while the dialog was open.
+        if busy:
+            self._log(f"Preset {name} not loaded: {busy}.")
+            self.print(f"Preset {name} not loaded: {busy}.", flag=PRINT.WARNING)
+            return
+        self._preset = preset
+        self._preset_load = _presets.Load(difference, self._log)
+        self.print(f"Loading preset {name}.")
+        self._tick_load()
+        if self._load_busy():
+            self._load_timer.start(self.SEQUENCE_MS)
+
+    def _load_refusal(self):
+        """Why no preset may be loaded now, '' when it may."""
+        if self._load_busy():
+            return "a preset is already being loaded"
+        if self.running():
+            return f"{self._sequence.word} is running"
+        running = self._activity_running()
+        return f"{running} running" if running else ""
+
+    def _tick_load(self):
+        if self._preset_load is None:
+            return
+        self._preset_load.tick(self.clock())
+        if self._preset_load.finished and self._load_timer is not None:
+            self._load_timer.stop()
+            self.print(self._preset_load.summary, flag=PRINT.MESSAGE if self._preset_load.ok else PRINT.WARNING)
+        self._show_preset()
+
+    # -- dialogs (replaced by tests)
+    def _ask_save(self, name):
+        """(name, comment) to save under, or None."""
+        dialog = QDialog(self.all_off_button.window())
+        dialog.setWindowTitle("Save preset")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Name"))
+        name_edit = QLineEdit(name)
+        layout.addWidget(name_edit)
+        layout.addWidget(QLabel("Comment (optional)"))
+        comment_edit = QLineEdit()
+        layout.addWidget(comment_edit)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        return (name_edit.text(), comment_edit.text()) if dialog.exec() else None
+
+    def _confirm_overwrite(self, name):
+        answer = QMessageBox.question(self.all_off_button.window(), "Save preset", f"Replace the preset {name}?")
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _confirm_load(self, preset, difference, busy):
+        """The differences, with Apply; True to apply. ``busy``: why it cannot now."""
+        dialog = QDialog(self.all_off_button.window())
+        dialog.setWindowTitle(f"Load preset: {preset['name']}")
+        dialog.resize(620, 420)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(f"{preset['name']}, saved {preset.get('saved', '')}" +
+                                (f": {preset['comment']}" if preset.get("comment") else "")))
+        table = QTableWidget(len(difference.changes), 3)
+        table.setHorizontalHeaderLabels(["Output", "Now", "Preset"])
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for row, change in enumerate(difference.changes):
+            now = "—" if change.current is None else f"{change.current:g} {change.unit}"
+            for column, text in enumerate((change.label, now, f"{change.target:g} {change.unit}")):
+                table.setItem(row, column, QTableWidgetItem(text))
+        layout.addWidget(table)
+        for title, lines in (("Not in this preset (left as they are)", difference.extra),
+                             ("Not found now", difference.missing),
+                             ("Not applied", [f"{label}: {why}" for label, why in difference.ignored]),
+                             ("Problems", difference.problems)):
+            if lines:
+                label = QLabel(f"<b>{html.escape(title)}:</b> {html.escape(', '.join(lines))}")
+                label.setWordWrap(True)
+                layout.addWidget(label)
+        blocked = busy or bool(difference.problems) or not difference.changes
+        note = busy or ("Nothing to change." if not difference.changes else "")
+        if note:
+            layout.addWidget(QLabel(f"Not loaded now: {note}." if busy else note))
+        buttons = QDialogButtonBox()
+        apply_button = buttons.addButton("Apply", QDialogButtonBox.ButtonRole.AcceptRole)
+        apply_button.setEnabled(not blocked)
+        buttons.addButton(QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        return bool(dialog.exec())
+
+    # ---------------------------------------------------------------- pressure interlock
+    def _gauges(self):
+        """(watched gauges, TPG366 interval in s, the TPG366 plugin): the settings as they are now."""
+        tpg = next((d for d in self._devices() if getattr(d, "name", "") == _overview.PRESSURE_DEVICE), None)
+        watched = _overview.limits(self.pressure_limit, self.funnel_limit)
+        gauges = _overview.read_gauges(tpg, watched, self._interlock.fresh(tpg, self.clock()))
+        interval = _overview.finite(getattr(getattr(tpg, "controller", None), "interval_s", None)) or 1.0
+        return gauges, interval, tpg
+
+    def _start_refusal(self, device):
+        """Why the interlock does not let this supply start now ('' to go ahead); called by its setOn."""
+        if not self.pressure_interlock or (device is not None and not _overview.supplies([device])):
+            return ""  # The readers (TPG366, DMMR) always start: the pressure must be read.
+        try:
+            return self._interlock.refusal(self._gauges()[0])
+        except Exception as exc:  # noqa: BLE001 - a fault of the interlock never blocks an ON
+            self._interlock_fault(exc)
+            return ""
+
+    def _start_refused(self, device, reason):
+        self._log(f"{device.name}: ON refused by the {reason}.")
+        device.print(f"ON refused by the {reason}.", flag=PRINT.WARNING)
+
+    def _start_allowed(self, device):
+        """Log the readings a start went through on: the proof that the pressure was checked."""
+        if self.pressure_interlock:
+            text = f"{device.name} ON: pressure checked: {self._interlock.checked(self._gauges()[0])}."
+        else:
+            text = f"{device.name} ON: pressure not checked (interlock disabled in Settings)."
+        self._log(text)
+        self.print(text)
+
+    def _start_hold(self, device):
+        """All ON: a supply waits for the TPG366's first reading (it was just turned ON), not to start unchecked."""
+        if not self.pressure_interlock or not _overview.supplies([device]):
+            return ""
+        try:
+            return "no pressure reading from the TPG366 yet" if self._interlock.unread(self._gauges()[0]) else ""
+        except Exception as exc:  # noqa: BLE001 - a fault of the interlock never blocks an ON
+            self._interlock_fault(exc)
+            return ""
+
+    def _interlock_fault(self, exc):
+        text = f"Pressure interlock not evaluated: {exc}"
+        if text != self._interlock_error:
+            self._interlock_error = text
+            self._log(text)
+            self.print(text, flag=PRINT.WARNING)
+
+    def _tick_interlock(self):
+        """The interlock, before and independently of the cards: an error there never stops it."""
+        try:
+            devices = self._devices()
+            for device in _overview.supplies(devices):
+                self._guard.install(device)
+            if self._interlock.titles != self._titles():
+                self._interlock.titles = self._titles()
+            if not self.pressure_interlock:
+                if self._interlock.tripped:
+                    self._interlock.clear()
+                self._show_interlock(("unknown", "Interlock disabled in Settings"))
+                return
+            gauges, interval, _ = self._gauges()
+            change = self._interlock.update(self.clock(), gauges, interval)
+            if change == "tripped":
+                text = f"Pressure interlock tripped: {self._interlock.cause}. Turning the supplies OFF."
+                self._log(text)
+                self.print(text, flag=PRINT.WARNING)
+                self._interlock_tried = None
+            elif change == "released":
+                self._log("Pressure interlock released: the pressure is back below its limit. Nothing was turned ON.")
+            if self._interlock.tripped:
+                self._enforce_interlock(devices)
+            self._show_interlock(self._interlock.state(gauges))
+            self._interlock_error = ""
+        except Exception as exc:  # noqa: BLE001 - said once, never raised into Qt's timer
+            self._interlock_fault(exc)
+
+    def _enforce_interlock(self, devices):
+        """Press the OFF of every supply that is ON; again every INTERLOCK_RETRY_S while one stays ON."""
+        on = [d for d in _overview.supplies(devices) if _overview.live(d)]
+        if not on:
+            return
+        now = self.clock()
+        if self.running():
+            if not self._sequence.on:
+                return  # All OFF (or the interlock's own OFF) is turning them OFF.
+            self._sequence.cancel("pressure interlock")
+        elif self._interlock_tried is not None and now - self._interlock_tried < self.INTERLOCK_RETRY_S:
+            return
+        self._interlock_tried = now
+        if self._preset_load is not None:
+            self._preset_load.cancel("pressure interlock")
+        self._start(False, on, title="Interlock OFF", reason="Pressure interlock.")
+
+    def _titles(self):
+        return {card["pressure"]: card["title"] for card in self._board.layout if card.get("pressure") is not None}
+
+    def _show_interlock(self, state):
+        if state == self._interlock_state:
+            return
+        previous, self._interlock_state = self._interlock_state, state
+        light, words = state
+        self.interlock_label.setText(f"<span style='color:{LIGHTS[light]}'>●</span> {html.escape(words)}")
+        self.interlock_label.setStyleSheet(f"font-weight: bold; color: {LIGHTS['fault']};" if light == "fault" else "")
+        if previous is not None and (previous[0] != light):
+            self._log(f"{words}.")
 
     # ---------------------------------------------------------------- All ON / All OFF
     def running(self):
@@ -521,20 +886,30 @@ class Overview(Plugin):
     def all_off(self):
         """No confirmation, always available; cancels a running All ON."""
         if self.running():
-            if not self._sequence.on:
+            if not self._sequence.on and not self._sequence.title:
                 self._log("All OFF already running.")
                 return
             self._sequence.cancel("All OFF pressed")
+        if self._preset_load is not None:
+            self._preset_load.cancel("All OFF pressed")
         self._start(False)
 
     def all_on(self):
         if self.running():
             self._log("A sequence is running: wait for it, or press All OFF.")
             return
+        if self._load_busy():
+            self._log("A preset is being loaded: wait for it.")
+            return
         devices = _overview.managed(self._devices(), True)
         if not devices:
             self._log("All ON: no device to turn ON.")
             self._show_sequence()
+            return
+        refused = self._start_refusal(None)
+        if refused:
+            self._log(f"All ON refused: {refused}.")
+            self.print(f"All ON refused: {refused}.", flag=PRINT.WARNING)
             return
         if not self._confirm_on(devices):
             self._log("All ON declined.")
@@ -553,9 +928,13 @@ class Overview(Plugin):
         box.exec()
         return box.clickedButton() is go
 
-    def _start(self, on):
-        self._sequence = _overview.Sequence(on, self._devices(), self.clock(), stop_activity=self._stop_activity,
-                                            activity=self._activity_running, log=self._log)
+    def _start(self, on, devices=None, title="", reason=""):
+        """All ON, All OFF, or the interlock's OFF of the supplies ``devices`` (no wait for the scans it stops)."""
+        self._sequence = _overview.Sequence(
+            on, self._devices() if devices is None else devices, self.clock(),
+            stop_activity=lambda: self._stop_activity(reason or "All OFF pressed."),
+            activity=None if title else self._activity_running, log=self._log, title=title,
+            refusal=self._start_refusal, hold=self._start_hold)
         self.print(f"{self._sequence.word}: " + (", ".join(s.name for s in self._sequence.steps) or "no device") + ".")
         self._tick_sequence()
         if self.running():
@@ -583,7 +962,7 @@ class Overview(Plugin):
         if sequence.finished:
             text, style = sequence.summary, "" if sequence.ok else f"color: {LIGHTS['fault']};"
         elif sequence.phase == "activity":
-            text, style = "All OFF: stopping scans and maps…", ""
+            text, style = f"{sequence.word}: stopping scans and maps…", ""
         else:
             pending = sequence.pending()
             waited = self.clock() - min(step.started for step in pending) if pending else 0.0
@@ -609,6 +988,11 @@ class Overview(Plugin):
             pass  # A log that cannot be written never stops anything.
 
     def close(self):
+        self._guard.remove()  # Every device gets its own setOn back.
+        if self._preset_load is not None:
+            self._preset_load.cancel("Explorer closing")
+        if self._load_timer is not None:
+            self._load_timer.stop()
         if self._timer is not None:
             self._timer.stop()
         if self._sequence_timer is not None:

@@ -1442,7 +1442,7 @@ class Transmission(Scan):
     The soft interlocks only stop the optimization; the protective interlock belongs in the hardware."""
 
     name = "Transmission"
-    version = "0.6.3"
+    version = "0.6.4"
     supportedVersion = "1.0"
     iconFile = "transmission.png"
     useInvalidWhileWaiting = False
